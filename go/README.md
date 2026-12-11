@@ -1,4 +1,4 @@
-# 奇瑞车辆 Go SDK 0.17.0
+# 奇瑞车辆 Go SDK 0.17.1
 
 新增 [STSP平台2车况、权限、常用控制与原始指令实验入口](../docs/stsp.md)，新增控制尚未实车验证。
 
@@ -14,7 +14,7 @@
 go get github.com/q10283245/chery-cloud-sdk/go@v0.17.0
 ```
 
-也可 clone 本仓库后，将模块 replace 到本地 `go` 子目录；发布版本使用 `go/v0.17.0` 子模块 tag；协议仍以 Android 3.7.4 为基线。
+也可 clone 本仓库后，将模块 replace 到本地 `go` 子目录；发布版本使用 `go/v0.17.1` 子模块 tag；协议仍以 Android 3.7.4 为基线。
 
 ## 登录和调用
 
@@ -179,6 +179,6 @@ DTSP 回执新增 `message`（Go 为 `Message`），透传服务端 `codeMsg`；
 
 可选无 WebView 验证：见[六端接入及自托管部署](../docs/browserless-captcha.md)。此功能需显式配置；原人工滑块接口继续可用。
 
-## 捷途云端接入（v0.17.0）
+## 捷途云端接入（v0.17.1）
 
-新增独立 `JetourAccountClient`，覆盖密码登录、短信发送与短信登录；`JetourSTSPClient`（PHP 为 `JetourStspClient`）可从登录会话构造，提供车辆、车况、权限、场景、控制与执行回执。控制必须显式提供本车 `modelCode`，不会默认套用奇瑞车型。详见[六端接入与调用示例](../docs/jetour-stsp.md)。本轮未联网发送短信或执行捷途实车控制。
+新增独立 `JetourAccountClient`，覆盖密码登录、短信发送与短信登录；`JetourSTSPClient`（PHP 为 `JetourStspClient`）可从登录会话构造，提供车辆、车况、权限、场景、控制与执行回执。控制必须显式提供本车 `modelCode`，不会默认套用奇瑞车型。详见[六端接入与调用示例](../docs/jetour-stsp.md)。v0.17.1 默认走 App 加密登录；Java 方式为显式兼容选项。捷途 F26 的实车结果和未确认项目见[验证记录](../docs/jetour-live-validation-20261211.md)。

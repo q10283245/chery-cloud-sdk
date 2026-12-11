@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chery-vehicle-sdk"
-version = "0.17.0"
+version = "0.17.1"
 description = "Independent Python client for the verified Chery Android 3.7.4 NTSP flow"
 readme = "README.md"
 license = {text = "MIT"}

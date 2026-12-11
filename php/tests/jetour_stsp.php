@@ -42,6 +42,7 @@ final class JetourStspFakeTransport implements Transport {
    $this->states++;$value=['vin'=>$this->mode==='wrong-vin'?'LVVTEST0000000003':$data['vin'],'lockParameter'=>true,'unlockStatus'=>'1','soc'=>null,'trunkDoor'=>'2'];
    if(array_key_exists($path,$this->stateByPath)){$value=$this->stateByPath[$path];}
   }elseif(str_ends_with($path,'remoteControl')){$this->controls++;jetourCheck($data['modelCode']==='fixture-model','explicit model');if($this->mode==='lost'){throw new \CheryVehicleSDK\TransportException('synthetic lost response');}$value=['sendId'=>$this->mode==='bad-ack'?'':'fixture-command'];
+  }elseif(str_ends_with($path,'remoteControl')){$this->controls++;if($this->mode==='control-password'){jetourCheck($data['pcode']==='654321','control credential forwarded');return ['status'=>200,'body'=>'{"status":"FAILED","errorCode":"508","errorMessage":"车控密码错误"}'];}jetourCheck($data['modelCode']==='fixture-model','explicit model');if($this->mode==='lost'){throw new \CheryVehicleSDK\TransportException('synthetic lost response');}$value=['sendId'=>$this->mode==='bad-ack'?'':'fixture-command'];
   }elseif(str_ends_with($path,'/remote/result')){$value=['sendId'=>$this->mode==='mismatch'?'other':$data['sendId'],'vin'=>$data['vin'],'status'=>$this->mode==='failed'?'CMD_FAILED':'CMD_SUCCEED','failedReason'=>'synthetic refusal'];
   }elseif(str_ends_with($path,'getSceneControlTask')){$value=['vin'=>$data['vin'],'tasks'=>[]];
   }elseif(str_ends_with($path,'getVehFuns')){$value=['funs'=>[],'modelCode'=>'fixture'];}
@@ -84,7 +85,7 @@ final class JetourAccountFake implements Transport {
  public array $calls=[];
  public function request(string $method,string $url,array $headers,?string $body,float $timeout):array{$this->calls[]=[$url,$headers,json_decode($body,true)];return ['status'=>200,'body'=>'{"status":200,"data":{"accessToken":"access","externalToken":{"sdkToken":"sdk"}}}'];}
 }
-$accountHttp=new JetourAccountFake();$account=new \CheryVehicleSDK\JetourAccountClient('stable-device',$accountHttp);$phone='1'.'3800000000';
+$accountHttp=new JetourAccountFake();$account=new \CheryVehicleSDK\JetourAccountClient('stable-device',$accountHttp,20,'java');$phone='1'.'3800000000';
 $account->sendSms($phone,['verified'=>'manual']);jetourCheck(!isset($accountHttp->calls[0][1]['tenantId'])&&$accountHttp->calls[0][2]['slideVerifyParam']===['verified'=>'manual'],'SMS profile');
 $session=$account->loginSms($phone,'123456');jetourCheck($accountHttp->calls[1][2]['deviceId']==='stable-device'&&$accountHttp->calls[1][1]['channelCode']==='jetour','login profile');
 $account->login($phone,'synthetic-password');jetourCheck($session['sdk_token']==='sdk'&&!isset($session['password']),'session');
@@ -106,4 +107,5 @@ $submit('synthetic-control-A');$boundClient->updateCredentials($fake->token,$fak
 $fake->token='synthetic-next-token';$boundClient->updateCredentials($fake->token,$fake->device);$submit(null);
 $boundClient->setControlCredential('synthetic-control-B');$boundClient->setControlCredential(null);$submit(null);
 $boundClient->setControlCredential('synthetic-control-B');$fake->device='synthetic-next-device';$boundClient->updateCredentials($fake->token,$fake->device);$submit(null);
+$http->mode='control-password';$before=$http->controls;try{$client->submitControl('LVVTEST0000000001','lock',['lockType'=>'0'],'fixture-model','654321');throw new RuntimeException('Expected 508');}catch(BusinessException $error){jetourCheck($error->businessCode==='508'&&$error->serverMessage==='车控密码错误'&&$http->controls===$before+1,'508 is definite business error without retry');}
 echo 'PASS: '.$jetourChecks." Jetour STSP checks\n";

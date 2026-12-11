@@ -59,6 +59,7 @@ private actor JetourReadFake: HTTPTransport {
       else if path.hasSuffix("getSceneControlTask") { payload = .object(["vin":request["vin"],"tasks":.array([])]) }
       else if path.hasSuffix("remoteControl") {
         controls += 1; XCTAssertEqual(request["modelCode"],.string("fixture-model"))
+        if commandMode == "password" { XCTAssertEqual(request["pcode"],.string("654321")); return HTTPResponse(status:200,body:"{\"status\":\"FAILED\",\"errorCode\":\"508\",\"errorMessage\":\"车控密码错误\"}") }
         if commandMode == "lost" { throw CheryError.protocolError }
         payload = .object(["sendId":.string(commandMode == "bad-ack" ? "" : "fixture-command")])
       }
@@ -230,7 +231,7 @@ extension JetourSTSPTests {
     let after = await http.controlCount(); XCTAssertEqual(after,before)
   }
   func testAccountHeadersAndPortableSession() async throws {
-    let http = JetourAccountFake(), account = try JetourAccountClient(deviceId:"stable-device",transport:http), phone = "1" + "3800000000"
+    let http = JetourAccountFake(), account = try JetourAccountClient(deviceId:"stable-device",transport:http,profile:"java"), phone = "1" + "3800000000"
     try await account.sendSMS(phone:phone,slideVerifyParam:.object(["verified":.string("manual")]))
     let session = try await account.loginSMS(phone:phone,code:"123456")
     _ = try await account.login(phone:phone,password:"synthetic-password")
@@ -239,5 +240,15 @@ extension JetourSTSPTests {
     XCTAssertEqual(calls[1].1["channelCode"],"jetour"); XCTAssertEqual(calls[1].2["deviceId"],.string("stable-device"))
     XCTAssertEqual(session["provider"],.string("jetour")); XCTAssertEqual(session["password"],.null)
     _ = try JetourSTSPClient.fromSession(session)
+  }
+}
+
+extension JetourSTSPTests {
+  func testControlCredential508IsDefiniteBusinessRejection() async throws {
+    let http = try transport(), client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+    await http.setCommandMode("password")
+    do { _ = try await client.submitControl(vin:"LVVTEST0000000001",action:"lock",parameters:["lockType":.string("0")],modelCode:"fixture-model",pcode:"654321"); XCTFail() }
+    catch let error as STSPError { XCTAssertEqual(error.code,"508"); XCTAssertEqual(error.serverMessage,"车控密码错误") }
+    let count = await http.controlCount(); XCTAssertEqual(count,1)
   }
 }

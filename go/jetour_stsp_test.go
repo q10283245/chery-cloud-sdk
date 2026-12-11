@@ -154,6 +154,12 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 			}
 		case jetourSTSPControl:
 			f.controls++
+			if f.mode == "control-password" {
+				if body["pcode"] != "654321" {
+					t.Fatal("control credential not forwarded")
+				}
+				return response(200, `{"status":"FAILED","errorCode":"508","errorMessage":"车控密码错误"}`), nil
+			}
 			if f.mode == "lost" {
 				return nil, fmt.Errorf("synthetic transport interruption")
 			}
@@ -364,7 +370,7 @@ func TestJetourAccountHeadersAndSession(t *testing.T) {
 		}
 		return response(200, `{"status":200,"data":{"accessToken":"access","externalToken":{"sdkToken":"sdk"}}}`), nil
 	})
-	account, e := NewJetourAccountClient("stable-device", JetourAccountOptions{HTTP: transport})
+	account, e := NewJetourAccountClient("stable-device", JetourAccountOptions{HTTP: transport, Profile: "java"})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -382,5 +388,15 @@ func TestJetourAccountHeadersAndSession(t *testing.T) {
 	raw, _ := json.Marshal(session)
 	if strings.Contains(string(raw), "password") || !strings.Contains(string(raw), "sdk_token") {
 		t.Fatal("session export")
+	}
+}
+
+func TestJetourControlCredential508RemainsBusinessError(t *testing.T) {
+	c, f := newJetourFixture(t)
+	f.mode = "control-password"
+	_, e := c.SubmitControl(context.Background(), "LVVTEST0000000001", "lock", map[string]any{"lockType": "0"}, "fixture-model", "654321", nil)
+	var rejected *BusinessError
+	if !errors.As(e, &rejected) || rejected.Code != "508" || rejected.ServerMessage != "车控密码错误" || f.controls != 1 {
+		t.Fatal("508 must preserve message without retry", e)
 	}
 }

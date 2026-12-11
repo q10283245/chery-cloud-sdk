@@ -135,6 +135,7 @@ try {
         if (route === STATE || route === STATE_EV) value = this.stateByPath?.[route] ?? { ...vector.state.input, vin: this.wrongVin ? vector.vehicles.expectedVINs[1] : vin };
         else if (route === CONTROL) {
           this.controls++; assert.equal(input.modelCode,'fixture-model');
+          if(this.commandMode==='password'){assert.equal(input.pcode,'654321');return {status:200,body:JSON.stringify({status:'FAILED',errorCode:'508',errorMessage:'车控密码错误'})}}
           if (this.commandMode === 'lost') throw new Error('synthetic interruption');
           value = {sendId:this.commandMode === 'bad-ack' ? '' : 'fixture-command'};
         } else if (route === RESULT) {
@@ -232,9 +233,39 @@ try {
   for(const mode of ['lost','bad-ack']){fullServer.commandMode=mode;const before=fullServer.controls;await assert.rejects(fullClient.submitCommand(vin,{code:'FindCar',value:0},'fixture-model'),e=>e.kind==='uncertain'&&!e.ticket.accepted);assert.equal(fullServer.controls,before+1)}
   const before=fullServer.controls;await assert.rejects(fullClient.submitCommand(vin,{code:'FindCar'},'fixture-model','','command',()=>{throw new Error('journal unavailable')}));assert.equal(fullServer.controls,before);scenarios++;
   const accountCalls=[];const accountTransport={async request(method,url,headers,body){accountCalls.push({url,headers,body:JSON.parse(body)});return {status:200,body:JSON.stringify({status:200,data:{accessToken:'access',externalToken:{sdkToken:'sdk'}}})}}};
-  const account=new JetourAccountClient('stable-device',accountTransport);const phone='1'+'3800000000';
+  const account=new JetourAccountClient('stable-device',accountTransport,20000,'java');const phone='1'+'3800000000';
   await account.sendSMS(phone,{verified:'manual'});const session=await account.loginSMS(phone,'123456');await account.login(phone,'synthetic-password');
   assert.equal(accountCalls[0].headers.tenantId,undefined);assert.deepEqual(accountCalls[0].body.slideVerifyParam,{verified:'manual'});assert.equal(accountCalls[1].headers.channelCode,'jetour');assert.equal(accountCalls[1].body.deviceId,'stable-device');assert.equal(session.sdk_token,'sdk');assert(!('password' in session));
   assert(JetourSTSPClient.fromSession(config,session,accountTransport) instanceof JetourSTSPClient);scenarios++;
+
+  fullServer.commandMode='password';const pinBefore=fullServer.controls;
+  await assert.rejects(fullClient.submitControl(vin,'lock',{lockType:'0'},'fixture-model','654321'),e=>e.kind==='business'&&e.code==='508'&&e.serverMessage==='车控密码错误');assert.equal(fullServer.controls,pinBefore+1);scenarios++;
+  function appDecrypt(raw,key,iv){const d=createDecipheriv('aes-'+key.length*8+'-cbc',key,iv);return Buffer.concat([d.update(raw),d.final()]).toString()}
+  function appOuter(value){const raw=Buffer.from(value.replaceAll('-','+'),'base64');const iv=raw.subarray(0,16);return [appDecrypt(raw.subarray(16),Buffer.from('vVfnp9ozfDQyonMKuqgZUWjtdV+7PtBqtMCwJqz2HKQ=','base64'),iv),iv]}
+  function appServer(mode='') {return {calls:[],async request(method,url,headers,body){
+    const endpoint=new URL(url);this.calls.push(endpoint.pathname);assert.equal(method,'POST');assert.equal(endpoint.hostname,'uaa-consumer.jetour.com.cn');assert.equal(headers.encryptFlag,'true');
+    for(const key of ['tenantId','channelCode','X-BIZ-BRAND'])assert.equal(headers[key],undefined);
+    const [query,qiv]=appOuter(endpoint.searchParams.get('encryptParam'));const [plain,biv]=appOuter(body);assert.equal(query,'access_token=&terminal=3');assert.notDeepEqual(qiv,biv);
+    const fields=JSON.parse(plain);assert.equal(fields.terminal,3);let status=200,data=null;
+    if(endpoint.pathname==='/api/v1/common/mobile/sms'){assert.equal(Object.keys(fields).length,fields.slideVerifyParam?3:2)}
+    else if(endpoint.pathname==='/api/v1/common/secret'){
+      assert.equal(fields.algorithm,'aes');data={random:mode==='bad-material'?'bad':'0123456789abcdef',iv:'abcdef0123456789'};
+      if(mode==='rejected'){status=400;data=null}if(mode==='lost')throw new Error('synthetic interruption');
+    }else{
+      const password=endpoint.pathname==='/api/v1/uaa/mobile/token/secret';assert(password||endpoint.pathname==='/api/v1/uaa/mobile/mobile-code-login');
+      assert.equal(fields.source,2);assert.equal(fields.deviceId,'stable-app-device');assert.equal(fields.devicePlatform,'android');assert.equal(fields.deviceType,undefined);assert.deepEqual(fields.slideVerifyParam,{verified:'manual'});
+      const encoded=fields[password?'password':'verificationCode'];assert.equal(appDecrypt(Buffer.from(encoded,'base64'),Buffer.from('0123456789abcdef'),Buffer.from('abcdef0123456789')),(password?'test-pass':'001234')+'|0123456789abcdef');
+      if(password)assert.equal(fields.client_id,'bigapp');else assert.equal(fields.isCreatePassword,false);
+      data={accessToken:'access',externalToken:{sdkToken:'sdk'}};
+    }
+    return {status:200,body:JSON.stringify({status,error:null,message:null,data})};
+  }}}
+  const appHTTP=appServer();const appAccount=new JetourAccountClient('stable-app-device',appHTTP);const manual={verified:'manual'};
+  await appAccount.sendSMS(phone);await appAccount.sendSMS(phone,manual);const appSession=await appAccount.loginSMS(phone,'001234',manual);await appAccount.login(phone,'test-pass',manual);
+  assert.equal(appSession.sdk_token,'sdk');assert(!('password' in appSession));assert.equal(appHTTP.calls.length,6);scenarios++;
+  for(const mode of ['rejected','bad-material','lost']){
+    const http=appServer(mode);const client=new JetourAccountClient('stable-app-device',http);
+    await assert.rejects(client.loginSMS(phone,'001234'),e=>mode!=='rejected'||e.kind==='business'&&e.code==='400');assert.equal(http.calls.length,1);scenarios++;
+  }
   console.log(JSON.stringify({ module: 'JetourSTSP ArkTS source', scenarios, result: 'passed', nativeProvider: 'not tested', liveNetwork: false }));
 } finally { rmSync(dir, { recursive: true, force: true }); }

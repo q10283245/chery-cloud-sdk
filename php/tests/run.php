@@ -139,3 +139,5 @@ foreach($featureCases as $row){$before=json_encode($row);$out=\CheryVehicleSDK\V
 echo "Channel-separated feature checks passed\n";
 
 require __DIR__.'/jetour_stsp.php';
+
+require __DIR__.'/jetour_account.php';

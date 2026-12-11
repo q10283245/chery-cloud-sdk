@@ -5,7 +5,7 @@ from .stores import MemoryStore, MacOSKeychainStore, EncryptedFileStore, import_
 from .errors import (CheryError, AuthenticationError, BusinessError, ProtocolError, TransportError,
                      UnsupportedFeature, CommandTimeout, CommandUncertain)
 
-__version__ = "0.17.0"
+__version__ = "0.17.1"
 __all__ = ["control_catalog", "CheryClient", "Config", "Session", "VehicleState", "CommandTicket", "CommandResult",
            "MemoryStore", "MacOSKeychainStore", "EncryptedFileStore", "import_validation_session",
            "CheryError", "AuthenticationError", "BusinessError", "ProtocolError", "TransportError",

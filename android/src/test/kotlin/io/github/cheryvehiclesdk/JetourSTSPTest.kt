@@ -51,6 +51,7 @@ class JetourSTSPTest {
                     path.endsWith("getSceneControlTask") -> JSONObject().put("vin",request.getString("vin")).put("tasks",JSONArray())
                     path.endsWith("remoteControl") -> {
                         controls++; assertEquals("fixture-model",request.getString("modelCode"))
+                        if(commandMode=="password"){assertEquals("654321",request.getString("pcode"));return HTTPResponse(200,"{\"status\":\"FAILED\",\"errorCode\":\"508\",\"errorMessage\":\"车控密码错误\"}")}
                         if(commandMode=="lost")throw CheryException("transport")
                         JSONObject().put("sendId",if(commandMode=="bad-ack")"" else "fixture-command")
                     }
@@ -197,10 +198,16 @@ class JetourSTSPTest {
         val http=object:HTTPTransport {override fun request(method:String,url:String,headers:Map<String,String>,body:String?,timeoutMillis:Int):HTTPResponse {
             calls.add(headers to JSONObject(body!!));return HTTPResponse(200,"{\"status\":200,\"data\":{\"accessToken\":\"access\",\"externalToken\":{\"sdkToken\":\"sdk\"}}}")
         }}
-        val account=JetourAccountClient("stable-device",http);val phone="1"+"3800000000"
+        val account=JetourAccountClient("stable-device",http,20_000,"java");val phone="1"+"3800000000"
         account.sendSMS(phone,JSONObject().put("verified","manual"));val session=account.loginSMS(phone,"123456");account.login(phone,"synthetic-password")
         assertFalse(calls[0].first.containsKey("tenantId"));assertEquals("manual",calls[0].second.getJSONObject("slideVerifyParam").getString("verified"))
         assertEquals("jetour",calls[1].first["channelCode"]);assertEquals("stable-device",calls[1].second.getString("deviceId"));assertFalse(session.has("password"));assertEquals("sdk",session.getString("sdk_token"))
         JetourSTSPClient.fromSession(Fake().config,session,http)
+    }
+
+    @Test fun controlCredential508IsNotRetriedOrMadeUncertain() {
+        val http=Fake();http.commandMode="password";val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+        try{client.submitControl("LVVTEST0000000001","lock",JSONObject().put("lockType","0"),"fixture-model","654321");fail()}catch(e:STSPException){assertEquals("508",e.code);assertEquals("车控密码错误",e.serverMessage)}
+        assertEquals(1,http.controls)
     }
 }
