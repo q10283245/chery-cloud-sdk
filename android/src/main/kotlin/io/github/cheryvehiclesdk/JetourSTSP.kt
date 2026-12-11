@@ -16,6 +16,9 @@ import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
+/** Server fields remain available explicitly; the exception description excludes payloads. */
+class JetourNTSPException(val code: String, val serverMessage: String): Exception("Jetour NTSP business error")
+
 /** Jetour STSP vehicle operations. Account login uses JetourAccountClient.
  * Synchronous serialized operations: call on a worker thread. The source Config is copied.
  */
@@ -60,8 +63,8 @@ class JetourSTSPClient(
     }
     /** ev=null: auto-select (fuel first, EV fallback, cached per VIN); true=EV; false=fuel. */
     @Synchronized fun state(vin: String, ev: Boolean? = null): JSONObject = operation {
-        checkVIN(vin)
-        if (fetchVehicles().none { it.getString("vin") == vin }) throw CheryException("authentication")
+        val vehicle = authorizedVehicle(vin)
+        if (isNTSP(vehicle)) return@operation ntspState(vin)
         val paths = when {
             ev == true -> listOf(STATE_EV)
             ev == false -> listOf(STATE)
@@ -81,8 +84,7 @@ class JetourSTSPClient(
         normalizeState(raw ?: empty ?: JSONObject(), vin)
     }
     @Synchronized fun permissions(vin: String): JSONObject = operation {
-        checkVIN(vin)
-        if (fetchVehicles().none { it.getString("vin") == vin }) throw CheryException("authentication")
+        requireVehicle(vin)
         request(PERMISSIONS,JSONObject().put("userId",authenticated!!.getString("userId")).put("vin",vin),sessionKey()).also {
             if (it.has("vin") && !it.isNull("vin") && it.opt("vin") != vin) throw CheryException("protocol")
         }
@@ -127,8 +129,53 @@ class JetourSTSPClient(
         JSONObject().put("userId", authenticated!!.getString("userId")).put("vin", vin)
 
     private fun requireVehicle(vin: String) {
+        if (isNTSP(authorizedVehicle(vin))) throw CheryException("unsupported")
+    }
+    private fun authorizedVehicle(vin: String): JSONObject {
         checkVIN(vin)
-        if (fetchVehicles().none { it.getString("vin") == vin }) throw CheryException("authentication")
+        return fetchVehicles().firstOrNull { it.getString("vin") == vin } ?: throw CheryException("authentication")
+    }
+    private fun isNTSP(vehicle: JSONObject): Boolean = when (val platform = vehicle.opt("platform")) {
+        null, JSONObject.NULL, "2" -> false
+        "0" -> true
+        is Number -> when (platform.toDouble()) { 0.0 -> true; 2.0 -> false; else -> throw CheryException("unsupported") }
+        else -> throw CheryException("unsupported")
+    }
+    private fun ntspState(vin: String): JSONObject {
+        val profile = settings.optJSONObject("jetour_ntsp") ?: throw CheryException("invalid_input")
+        val base = profile.opt("base_url") as? String ?: throw CheryException("invalid_input")
+        val secret = profile.opt("app_secret") as? String ?: throw CheryException("invalid_input")
+        val endpoint = try { java.net.URI(base) } catch (_: Exception) { throw CheryException("invalid_input") }
+        if (endpoint.scheme != "https" || endpoint.host.isNullOrEmpty() || endpoint.rawUserInfo != null ||
+            endpoint.rawQuery != null || endpoint.rawFragment != null || endpoint.path !in listOf("", "/") ||
+            profile.opt("brand") != "jetour" || !validCredential(secret)) throw CheryException("invalid_input")
+        val body = JSONObject().put("vin",vin)
+        val stamp = System.currentTimeMillis().toString()
+        val nonce = java.util.UUID.randomUUID().toString().replace("-","")
+        val headers = mapOf("Content-Type" to "application/json", "userId" to authenticated!!.getString("userId"),
+            "Authorization" to token, "x-App-Id" to "jetour", "x-App-Sys" to "Android", "x-App-Sys-Version" to "33",
+            "x-Mobile-Model" to "CheryVehicleSDK", "timestamp" to stamp, "nonce" to nonce,
+            "sign" to ProtocolCrypto.sign(body,secret,nonce,stamp,"jetour"))
+        val response = transport.request("POST",base.trimEnd('/') + "/asd/v1/rt/data",headers,body.toString(),timeoutMillis)
+        if (response.status == 401) { authenticated = null; discovered = emptyList(); throw CheryException("authentication") }
+        if (response.status !in 200..299) throw CheryException("http",response.status.toString())
+        if (response.body.toByteArray(Charsets.UTF_8).size > 1_048_576) throw CheryException("protocol")
+        try {
+            val envelope = JSONObject(response.body)
+            if (envelope.opt("code") != "000000") {
+                val message = listOf("message","msg","description").firstNotNullOfOrNull { (envelope.opt(it) as? String)?.takeIf(String::isNotEmpty) } ?: ""
+                throw JetourNTSPException(envelope.optString("code"),message)
+            }
+            val result = when (val value = envelope.opt("body")) {
+                is JSONObject -> value
+                is String -> JSONObject(value)
+                else -> throw CheryException("protocol")
+            }
+            if (result.opt("vin") != vin) throw CheryException("protocol")
+            return result
+        } catch (error: CheryException) { throw error }
+        catch (error: JetourNTSPException) { throw error }
+        catch (_: Exception) { throw CheryException("protocol") }
     }
 
     @Synchronized fun commandResult(ticket: CommandTicket): CommandResult = operation { receipt(ticket, timeoutMillis) }

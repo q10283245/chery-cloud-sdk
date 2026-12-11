@@ -8,7 +8,7 @@ export { ZhiyunResponses } from './src/main/ets/ZhiyunResponses';
 export { VehicleCapabilities } from './src/main/ets/VehicleCapabilities';
 export { QQLoginError } from './src/main/ets/QQLogin';
 
-export { StspConfig, StspError } from './src/main/ets/STSP';
+export { StspConfig, StspError, JetourNTSPConfig } from './src/main/ets/STSP';
 
 export { STSPFeatures } from './src/main/ets/STSPFeatures';
 
@@ -21,6 +21,6 @@ export { CaptchaSolver, CaptchaTicket } from './src/main/ets/CaptchaSolver';
 
 export { CheryFeatures } from './src/main/ets/CheryFeatures';
 
-export { JetourSTSPClient, normalizeJetourSTSPState } from './src/main/ets/JetourSTSP';
+export { JetourSTSPClient, JetourNTSPError, normalizeJetourSTSPState } from './src/main/ets/JetourSTSP';
 
 export { JetourAccountClient } from './src/main/ets/JetourAccount';

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "vin": "LAAAAAAAAAAAAAAAA",
+  "sdk_token": "synthetic-sdk",
+  "user_id": "1234567890123456",
+  "profile": {
+    "base_url": "https://ntsp.example.invalid",
+    "brand": "jetour",
+    "app_secret": "synthetic-jetour-ntsp-secret"
+  },
+  "state": {
+    "vin": "LAAAAAAAAAAAAAAAA",
+    "doorLock": "0",
+    "frontLeftDoor": "1",
+    "engineState": "0",
+    "oilSurplus": "57",
+    "odometer": "12345",
+    "onlineState": "1"
+  },
+  "request": {
+    "path": "/asd/v1/rt/data",
+    "body": {
+      "vin": "LAAAAAAAAAAAAAAAA"
+    },
+    "timestamp": "1797114900560",
+    "nonce": "syntheticJetourNtspNonce1234567890",
+    "sign": "E924GZV4FMK+YCVVHB88SWSJBHZYUIK8EPYNU2UQ5FE="
+  }
+}

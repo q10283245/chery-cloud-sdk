@@ -2,6 +2,8 @@
 
 v0.17.1 将默认账号登录切换为已验证成功的捷途 App 加密流程；所提供 Java 的签名和 STSP 车况/车控层继续使用。v0.17.0 的 Java 短信登录在本次账号测试中返回业务 400，因此保留为显式兼容模式，不作为默认路径。六端离线回归通过；本次 F26 实车结果见[验证记录](jetour-live-validation-20261211.md)。
 
+v0.17.2 源码新增 [捷途 NTSP 车况读取](jetour-ntsp.md)：车辆列表 `platform=0` 时，现有 `state/State` 自动使用 NTSP 通道，保留 NTSP 原始字段；`platform=2` 保持 STSP 流程。NTSP 权限、场景、车控和 STSP 命令回执会明确返回不支持，不再误发到 STSP 车辆接口。
+
 ## 使用流程
 
 1. 宿主生成并稳定保存自己的设备 ID，传给 `JetourAccountClient`。不要使用示例固定 UUID，也不要每次请求重新生成。
@@ -155,6 +157,6 @@ Java 模式继续使用原头和普通 JSON：短信省略 `tenantId/channelCode
 
 登录方法也可传人工验证对象：Python 关键字 `slide_verify_param`、Go 的 `LoginSMSWithVerification / LoginWithVerification` 方法传 map、其余端可选 `slideVerifyParam`。Java 登录不支持该对象，传入会在联网前拒绝。账号失败优先保留业务 status；即使服务端 error/message 为 null，也能取得 400 等状态。重复错误文本去重，且不会因失败自动发新短信或重复消费验证码。
 
-状态保留原字段，补齐锁态、电量、续航、车门与坐标别名。`lockParameter` 只接受布尔值判断锁态，不将不明确的 `unlockStatus` 当作锁态；未知值仍为未知。
+STSP 状态保留原字段，补齐锁态、电量、续航、车门与坐标别名。`lockParameter` 只接受布尔值判断锁态，不将不明确的 `unlockStatus` 当作锁态；未知值仍为未知。NTSP 分支保留自己的 `doorLock`、门窗等字段，不经过这组 STSP 重映射。
 
 车辆列表路径里的 `btKey` 仅用于读取账号车辆记录。本云端库不包含数字钥匙签发、注册、配对或蓝牙通信实现。

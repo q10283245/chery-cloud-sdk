@@ -4,7 +4,7 @@ plugins {
     id("maven-publish")
 }
 group = "io.github.q10283245"
-version = "0.17.1"
+version = "0.17.2"
 android {
     namespace = "io.github.cheryvehiclesdk"
     compileSdk = 35

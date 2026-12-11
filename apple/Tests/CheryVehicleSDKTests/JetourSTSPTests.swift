@@ -21,11 +21,17 @@ private actor JetourReadFake: HTTPTransport {
                    "/app-vehicle/v2/appVehicle/queryVehStatusEV": ev]
   }
   func headerSnapshot() -> [[String: String]] { headersLog }
+  var ntspReply: JSON
+  var ntspStatus = 200
+  let ntsp: JSON
+  func setNTSPReply(_ reply: JSON, status: Int = 200) { ntspReply = reply; ntspStatus = status }
   func setCommandMode(_ mode: String) { commandMode = mode }
   func controlCount() -> Int { controls }
-  init(old: JSON, vectors: JSON) throws {
+  init(old: JSON, vectors: JSON, ntsp: JSON) throws {
+    self.ntsp = ntsp
+    ntspReply = .object(["code":.string("000000"),"body":ntsp["state"]])
     config = .object(["base_url":.string("https://jetour.mychery.com:86"),"app_id":.string("fixture-app"),
-      "app_secret":.string("fixture-secret"),"public_key_base64":old["public_key_base64"]])
+      "app_secret":.string("fixture-secret"),"public_key_base64":old["public_key_base64"],"jetour_ntsp":ntsp["profile"]])
     rsaAuth = old["auth"].text
     let auth = try STSP.recover(rsaAuth,config:config)
     key = STSP.aesKey(auth["aesKey"].text)
@@ -37,6 +43,20 @@ private actor JetourReadFake: HTTPTransport {
   func snapshot() -> ([String],[String]) { (routes,tokens) }
   func request(method: String,url: URL,headers: [String:String],body: String?,timeout: TimeInterval) async throws -> HTTPResponse {
     let path = url.path
+    if path == "/asd/v1/rt/data" {
+      routes.append(path); tokens.append(headers["Authorization"] ?? "")
+      XCTAssertEqual(method,"POST"); XCTAssertEqual(url.host,"ntsp.example.invalid")
+      let payload = try JSON.parse(body!)
+      XCTAssertEqual(payload,ntsp["request"]["body"])
+      XCTAssertEqual(headers["userId"],"synthetic-auth-user"); XCTAssertEqual(headers["Authorization"],"fixture-token")
+      XCTAssertEqual(headers["Content-Type"],"application/json"); XCTAssertEqual(headers["x-App-Id"],"jetour")
+      XCTAssertEqual(headers["x-App-Sys"],"Android"); XCTAssertEqual(headers["x-App-Sys-Version"],"33")
+      XCTAssertEqual(headers["x-Mobile-Model"],"CheryVehicleSDK")
+      for field in ["Access_token","tenantId","channelCode","channel_code","X-BIZ-BRAND"] { XCTAssertNil(headers[field]) }
+      XCTAssertEqual(headers["sign"],try ProtocolCrypto.sign(payload.object!,secret:ntsp["profile"]["app_secret"].text,
+        nonce:headers["nonce"]!,timestamp:headers["timestamp"]!,brand:"jetour"))
+      return HTTPResponse(status:ntspStatus,body:try ntspReply.compact())
+    }
     XCTAssertEqual(method,"POST"); XCTAssertEqual(url.host,"jetour.mychery.com"); XCTAssertEqual(url.port,86)
     XCTAssertEqual(headers["tenantId"],"jetour"); XCTAssertEqual(headers["channelCode"],"jetour")
     XCTAssertEqual(headers["X-BIZ-BRAND"],"jetour")
@@ -76,7 +96,6 @@ final class JetourSTSPTests: XCTestCase {
   private func fixture(_ name: String) throws -> JSON {
     try JSON.parse(String(contentsOf:Bundle.module.url(forResource:name,withExtension:"json")!))
   }
-  private func transport() throws -> JetourReadFake { try JetourReadFake(old:fixture("stsp_vectors"),vectors:fixture("jetour_stsp_vectors")) }
   func testSharedRoutingRecoveryAndUnknownEnums() async throws {
     let vectors = try fixture("jetour_stsp_vectors"), vin = "LVVTEST0000000001"
     for row in vectors["normalizationCases"].array! {
@@ -122,6 +141,106 @@ final class JetourSTSPTests: XCTestCase {
     try await client.setControlCredential("synthetic-control-B")
     try await client.updateCredentials(sdkToken:"synthetic-next-token",deviceId:"next-device")
     try await submit(nil)
+  }
+  private func transport() throws -> JetourReadFake { try JetourReadFake(old:fixture("stsp_vectors"),vectors:fixture("jetour_stsp_vectors"),ntsp:fixture("jetour_ntsp_vectors")) }
+  private func ntspList(_ platform: JSON) throws -> JSON {
+    .object(["bindDtos":.array([.object(["vin":try fixture("jetour_ntsp_vectors")["vin"],"platform":platform])]),"grantDtos":.array([])])
+  }
+  func testNTSPSharedSignatureRoutingAndRawState() async throws {
+    let vector = try fixture("jetour_ntsp_vectors"), vin = vector["vin"].text
+    XCTAssertEqual(try ProtocolCrypto.sign(vector["request"]["body"].object!,secret:vector["profile"]["app_secret"].text,
+      nonce:vector["request"]["nonce"].text,timestamp:vector["request"]["timestamp"].text,brand:"jetour"),vector["request"]["sign"].text)
+    for platform in [JSON.string("0"), .number(0)] {
+      let http = try transport(); await http.setList(try ntspList(platform))
+      let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+      let raw = try await client.state(vin:vin); XCTAssertEqual(raw,vector["state"])
+      XCTAssertEqual(raw["doorLock"],.string("0")); XCTAssertEqual(raw["frontLeftDoor"],.string("1"))
+      XCTAssertEqual(raw["stspRawDoorLock"],.null)
+      await http.setNTSPReply(.object(["code":.string("000000"),"body":.string(try vector["state"].compact())]))
+      let stringBody = try await client.state(vin:vin); XCTAssertEqual(stringBody,vector["state"])
+      let routes = await http.snapshot().0
+      XCTAssertEqual(routes.filter { $0 == "/asd/v1/rt/data" }.count,2)
+      XCTAssertFalse(routes.contains { $0.hasSuffix("queryVehStatusEV") })
+      XCTAssertEqual(routes.filter { $0.hasSuffix("queryBindList") }.count,2)
+    }
+  }
+  func testUnknownPlatformsAndNTSPControlsNeverReachSTSP() async throws {
+    let vin = try fixture("jetour_ntsp_vectors")["vin"].text
+    for platform in [JSON.bool(false),.bool(true),.number(1),.number(3),.string("garbage")] {
+      let http = try transport(); await http.setList(try ntspList(platform))
+      let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+      do { _ = try await client.state(vin:vin); XCTFail() } catch CheryError.unsupported {}
+      let routes = await http.snapshot().0; XCTAssertEqual(routes.count,2)
+    }
+    let http = try transport(); await http.setList(try ntspList(.string("0")))
+    let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+    do { _ = try await client.permissions(vin:vin); XCTFail() } catch CheryError.unsupported {}
+    do { _ = try await client.scenes(vin:vin); XCTFail() } catch CheryError.unsupported {}
+    do { _ = try await client.submitCommand(vin:vin,command:.object(["code":.string("FindCar")]),modelCode:"fixture-model"); XCTFail() } catch CheryError.unsupported {}
+    do { _ = try await client.commandResult(CommandTicket(vin:vin,seq:"fixture-command",action:"jetour:lock",platform:2)); XCTFail() } catch CheryError.unsupported {}
+    let routes = await http.snapshot().0
+    XCTAssertTrue(routes.allSatisfy { $0.hasSuffix("sdkAuth") || $0.hasSuffix("queryBindList") })
+  }
+  func testExplicitSTSPAndNullPlatformKeepLegacyState() async throws {
+    for platform in [JSON.string("2"),.number(2),.null] {
+      let http = try transport()
+      await http.setList(.object(["bindDtos":.array([.object(["vin":.string("LVVTEST0000000001"),"platform":platform])]),"grantDtos":.array([])]))
+      let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+      let result = try await client.state(vin:"LVVTEST0000000001"); XCTAssertEqual(result["doorLock"],.string("0"))
+      let routes = await http.snapshot().0; XCTAssertEqual(routes.last,"/app-vehicle/v2/appVehicle/queryVehStatusEV")
+    }
+  }
+  func testNTSPRejectionsDoNotFallbackAnd401RetiresAuthentication() async throws {
+    let vector = try fixture("jetour_ntsp_vectors"), vin = vector["vin"].text
+    let invalid: [JSON] = [.object(["vin":.string("LVVTEST0000000009")]),.array([]),.null,.string("not json")]
+    for body in invalid {
+      let http = try transport(); await http.setList(try ntspList(.number(0)))
+      await http.setNTSPReply(.object(["code":.string("000000"),"body":body]))
+      let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+      do { _ = try await client.state(vin:vin); XCTFail() } catch CheryError.protocolError {}
+      let routes = await http.snapshot().0; XCTAssertEqual(routes.count,3)
+    }
+    let http = try transport(); await http.setList(try ntspList(.number(0)))
+    let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+    await http.setNTSPReply(.object(["code":.string("DENIED"),"message":.string("synthetic refusal")]))
+    do { _ = try await client.state(vin:vin); XCTFail() }
+    catch let error as JetourNTSPError { XCTAssertEqual(error.code,"DENIED"); XCTAssertEqual(error.serverMessage,"synthetic refusal"); XCTAssertEqual(error.description,"Jetour NTSP business error") }
+    await http.setNTSPReply(.object([:]),status:401)
+    do { _ = try await client.state(vin:vin); XCTFail() } catch CheryError.authentication {}
+    var routes = await http.snapshot().0; XCTAssertEqual(routes.filter { $0.hasSuffix("sdkAuth") }.count,1)
+    await http.setNTSPReply(.object(["code":.string("000000"),"body":vector["state"]]))
+    _ = try await client.state(vin:vin)
+    routes = await http.snapshot().0; XCTAssertEqual(routes.filter { $0.hasSuffix("sdkAuth") }.count,2)
+    XCTAssertFalse(routes.contains { $0.hasSuffix("queryVehStatusEV") })
+  }
+  func testNTSPMissingConfigurationAndUnboundVINFailBeforeRead() async throws {
+    let vector = try fixture("jetour_ntsp_vectors"), vin = vector["vin"].text
+    for profile in [JSON.null,.object(["base_url":.string("http://ntsp.example.invalid"),"brand":.string("jetour"),"app_secret":.string("fixture")])] {
+      let http = try transport(); await http.setList(try ntspList(.number(0)))
+      var config = http.config.object!; config["jetour_ntsp"] = profile
+      let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:.object(config))
+      do { _ = try await client.state(vin:vin); XCTFail() } catch CheryError.invalidInput {}
+      let routes = await http.snapshot().0; XCTAssertEqual(routes.count,2)
+    }
+    let http = try transport(), client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+    do { _ = try await client.state(vin:vin); XCTFail() } catch CheryError.authentication {}
+    let routes = await http.snapshot().0; XCTAssertEqual(routes.count,2)
+  }
+  func testNTSPBusinessMessageFallbackUsesOnlyNonemptyStrings() async throws {
+    let cases: [(JSON,String)] = [
+      (.object(["msg":.string("actual msg refusal")]),"actual msg refusal"),
+      (.object(["message":.string(""),"msg":.number(42),"description":.string("description refusal")]),"description refusal"),
+      (.object(["message":.string("preferred message"),"msg":.string("other msg")]),"preferred message"),
+      (.object(["message":.bool(false),"msg":.string(""),"description":.null]),"")]
+    for (fields,expected) in cases {
+      let http = try transport(); await http.setList(try ntspList(.number(0)))
+      var envelope = fields.object!; envelope["code"] = .string("DENIED")
+      await http.setNTSPReply(.object(envelope))
+      let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+      do { _ = try await client.state(vin:try fixture("jetour_ntsp_vectors")["vin"].text); XCTFail() }
+      catch let error as JetourNTSPError { XCTAssertEqual(error.code,"DENIED"); XCTAssertEqual(error.serverMessage,expected); XCTAssertEqual(error.description,"Jetour NTSP business error") }
+      let routes = await http.snapshot().0; XCTAssertEqual(routes.count,3)
+    }
   }
   func testSharedJavaCryptoAndStrictStateVectors() throws {
     let vectors = try fixture("jetour_stsp_vectors")

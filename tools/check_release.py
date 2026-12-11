@@ -2,6 +2,7 @@
 """Check tracked release sources without printing matched secrets or making network calls."""
 from pathlib import Path
 import hashlib,json,re,subprocess,sys
+from urllib.parse import urlsplit
 ROOT=Path(__file__).resolve().parents[1]
 
 def cloud_boundary_violation(name, text=None):
@@ -85,7 +86,15 @@ stsp_configs=[ROOT/'protocol/stsp_defaults.json',ROOT/'python/src/chery_vehicle_
 if len({hashlib.sha256(p.read_bytes()).digest() for p in stsp_configs})!=1:hits.append(('stsp_defaults.json','language_copies_differ'))
 for p in stsp_configs:
  d=json.loads(p.read_text())
- if set(d)!={'base_url','app_id','app_secret','public_key_base64','brand'} or not d['base_url'].startswith('https://'):hits.append((str(p.relative_to(ROOT)),'invalid_stsp_protocol_config'))
+ if set(d)!={'base_url','app_id','app_secret','public_key_base64','brand','jetour_ntsp'} or not d['base_url'].startswith('https://'):hits.append((str(p.relative_to(ROOT)),'invalid_stsp_protocol_config'))
+ n=d.get('jetour_ntsp')
+ if not isinstance(n,dict) or set(n)!={'base_url','brand','app_secret'}:
+  hits.append((str(p.relative_to(ROOT)),'invalid_jetour_ntsp_config'));continue
+ u=urlsplit(n.get('base_url',''))
+ if u.scheme!='https' or not u.hostname or u.username is not None or u.password is not None or u.query or u.fragment or u.path not in ('','/') or n.get('brand')!='jetour' or not isinstance(n.get('app_secret'),str) or not n['app_secret']:
+  hits.append((str(p.relative_to(ROOT)),'invalid_jetour_ntsp_config'))
+jetour_ntsp_vectors=[ROOT/p for p in ['protocol/jetour_ntsp_vectors.json','python/tests/jetour_ntsp_vectors.json','go/testdata/jetour_ntsp_vectors.json','php/tests/jetour_ntsp_vectors.json','apple/Tests/CheryVehicleSDKTests/jetour_ntsp_vectors.json','android/src/test/resources/jetour_ntsp_vectors.json','harmony/tests/jetour_ntsp_vectors.json']]
+if len({hashlib.sha256(p.read_bytes()).digest() for p in jetour_ntsp_vectors})!=1:hits.append(('jetour_ntsp_vectors.json','language_copies_differ'))
 for p in configs:
  d=json.loads(p.read_text())
  if set(d)!={'app_version','app_version_code','auth_base','bff_base','ntsp_base','brand','app_body_key_base64','ntsp_app_secret'}:hits.append((str(p.relative_to(ROOT)),'unexpected_protocol_config_field'))

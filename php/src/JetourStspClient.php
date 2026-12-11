@@ -2,7 +2,7 @@
 declare(strict_types=1);
 namespace CheryVehicleSDK;
 
-/** Independent Jetour STSP adapter. Account login is provided by JetourAccountClient. */
+/** Jetour STSP adapter with NTSP state routing. Account login is provided by JetourAccountClient. */
 final class JetourStspClient {
     private const AUTH='/app-vehicle/v1/appKey/sdkAuth';
     private const VEHICLES='/app-btkey/v1/btKey/queryBindList';
@@ -107,7 +107,45 @@ final class JetourStspClient {
         }
         return $result;
     }
-    private function bound(string $vin):void {self::vin($vin);foreach($this->readVehicles() as $row){if($row['vin']===$vin){return;}}throw new SdkException('Vehicle is not in current Jetour account list');}
+    private function boundVehicle(string $vin):array {self::vin($vin);foreach($this->readVehicles() as $row){if($row['vin']===$vin){return $row;}}throw new SdkException('Vehicle is not in current Jetour account list');}
+    private static function platform(array $row):int {
+        $value=$row['platform']??null;
+        if($value===null||$value==='2'||((is_int($value)||is_float($value))&&$value==2)){return 2;}
+        if($value==='0'||((is_int($value)||is_float($value))&&$value==0)){return 0;}
+        throw new SdkException('Unsupported Jetour vehicle platform');
+    }
+    private function bound(string $vin):void {if(self::platform($this->boundVehicle($vin))!==2){throw new SdkException('Jetour NTSP operation is not supported');}}
+    private function ntspState(string $vin):array {
+        $profile=$this->config['jetour_ntsp']??null;
+        if(!is_array($profile)||($profile['brand']??null)!=='jetour'||!is_string($profile['base_url']??null)||!is_string($profile['app_secret']??null)){throw new SdkException('Invalid Jetour NTSP profile');}
+        $url=parse_url($profile['base_url']);
+        if($url===false||($url['scheme']??null)!=='https'||empty($url['host'])||isset($url['user'])||isset($url['pass'])||isset($url['query'])||isset($url['fragment'])||!in_array($url['path']??'',['','/'],true)){throw new SdkException('HTTPS Jetour NTSP base required');}
+        self::credential($profile['app_secret'],4096);
+        $path='/asd/v1/rt/data';$body=['vin'=>$vin];$nonce=bin2hex(random_bytes(16));$timestamp=(string)(int)floor(microtime(true)*1000);
+        $response=$this->http->request('POST',rtrim($profile['base_url'],'/').$path,[
+            'Content-Type'=>'application/json; charset=utf-8','userId'=>$this->userId,'Authorization'=>$this->sdkToken,
+            'x-App-Id'=>'jetour','x-App-Sys'=>'Android','x-App-Sys-Version'=>'33','x-Mobile-Model'=>'CheryVehicleSDK',
+            'nonce'=>$nonce,'timestamp'=>$timestamp,'sign'=>Crypto::sign($body,$profile['app_secret'],$nonce,$timestamp,'jetour'),
+        ],Crypto::json($body),$this->timeout);
+        $status=$response['status']??null;
+        if(!is_int($status)||$status<200||$status>=300){if($status===401){$this->key=null;$this->userId='';}throw new HttpException(is_int($status)?$status:0);}
+        $raw=$response['body']??null;
+        if(!is_string($raw)||strlen($raw)>1024*1024){throw new ProtocolException('Invalid Jetour NTSP response');}
+        try{$envelope=json_decode($raw,false,512,JSON_THROW_ON_ERROR);}catch(\JsonException){throw new ProtocolException('Jetour NTSP response is not JSON');}
+        if(!$envelope instanceof \stdClass){throw new ProtocolException('Jetour NTSP response object required');}
+        if(($envelope->code??null)!=='000000'){
+            $message='';foreach(['message','msg','description'] as $field){$candidate=$envelope->$field??null;if(is_string($candidate)&&$candidate!==''){$message=$candidate;break;}}
+            throw new BusinessException((string)($envelope->code??'missing'),$path,$message);
+        }
+        $value=$envelope->body??null;
+        if(is_string($value)){
+            if(strlen($value)>1024*1024){throw new ProtocolException('Jetour NTSP body too large');}
+            try{$value=json_decode($value,false,512,JSON_THROW_ON_ERROR);}catch(\JsonException){throw new ProtocolException('Invalid Jetour NTSP body JSON');}
+        }elseif($value instanceof \stdClass&&strlen(Crypto::json($value))>1024*1024){throw new ProtocolException('Jetour NTSP body too large');}
+        if(!$value instanceof \stdClass){throw new ProtocolException('Jetour NTSP body object required');}
+        if(($value->vin??null)!==$vin){throw new ProtocolException('Jetour NTSP state VIN mismatch');}
+        return json_decode(Crypto::json($value),true,512,JSON_THROW_ON_ERROR);
+    }
     private const STATE_SIGNALS=['vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
         'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lrbfDoor','rrbfDoor','doorLock',
         'lockParameter','fortification','airCondSwitch','batteryVoltage'];
@@ -120,7 +158,7 @@ final class JetourStspClient {
     }
     /** $ev: null=auto (fuel first, EV fallback, cached per VIN), true=EV, false=fuel. */
     public function state(string $vin,?bool $ev=null):array {return $this->operation(function()use($vin,$ev):array{
-        $this->bound($vin);
+        $row=$this->boundVehicle($vin);if(self::platform($row)===0){return $this->ntspState($vin);}
         $paths=$ev===true?[self::STATE_EV]:($ev===false?[self::STATE]:
             (isset($this->statePaths[$vin])?[$this->statePaths[$vin],$this->statePaths[$vin]===self::STATE?self::STATE_EV:self::STATE]:[self::STATE,self::STATE_EV]));
         $empty=null;$raw=[];

@@ -2,11 +2,29 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { JsonObject, ProtocolCrypto as C, CheryError, str, object } from './Protocol';
 
+/** Separate Jetour NTSP credentials; the STSP app secret must not be reused. */
+export class JetourNTSPConfig {
+  base_url: string = ''; brand: string = ''; app_secret: string = '';
+  static fromJson(text: string): JetourNTSPConfig {
+    const value = object(JSON.parse(text) as Object); const config = new JetourNTSPConfig();
+    config.base_url = typeof value['base_url'] === 'string' ? value['base_url'] as string : '';
+    config.brand = typeof value['brand'] === 'string' ? value['brand'] as string : '';
+    config.app_secret = typeof value['app_secret'] === 'string' ? value['app_secret'] as string : '';
+    return config;
+  }
+  validate(): void {
+    if (!/^https:\/\/[^/?#@\s]+(?:\/[^?#\s]*)?$/.test(this.base_url) || this.brand !== 'jetour' || !this.app_secret.trim()) {
+      throw new CheryError('unsupported', 'jetourNTSPConfigurationRequired');
+    }
+  }
+}
 export class StspConfig {
   base_url: string = ''; app_id: string = ''; app_secret: string = ''; public_key_base64: string = ''; brand: string = '';
+  jetour_ntsp?: JetourNTSPConfig;
   static fromJson(text: string): StspConfig {
     const v = object(JSON.parse(text) as Object); const c = new StspConfig();
     c.base_url = str(v['base_url']); c.app_id = str(v['app_id']); c.app_secret = str(v['app_secret']); c.public_key_base64 = str(v['public_key_base64']); c.brand = str(v['brand']);
+    if (v['jetour_ntsp'] !== undefined && v['jetour_ntsp'] !== null) { c.jetour_ntsp = JetourNTSPConfig.fromJson(JSON.stringify(v['jetour_ntsp'])); }
     if (!/^https:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(c.base_url) || !c.app_id || !c.app_secret || !c.public_key_base64 || !c.brand) { throw new CheryError('invalidInput'); }
     return c;
   }

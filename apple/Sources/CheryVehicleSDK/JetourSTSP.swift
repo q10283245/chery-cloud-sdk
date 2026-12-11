@@ -2,6 +2,13 @@ import Foundation
 import CommonCrypto
 import Security
 
+/// Server business status from the Jetour NTSP state service.
+public struct JetourNTSPError: Error, Sendable, CustomStringConvertible {
+  public let code: String
+  public let serverMessage: String
+  public var description: String { "Jetour NTSP business error" }
+}
+
 /// Jetour STSP profile supplied by the user. Uses the bundled public profile
 /// with explicit Jetour channel headers; does not claim recovery of a different official iOS key.
 /// Account login is provided by JetourAccountClient.
@@ -59,8 +66,8 @@ public actor JetourSTSPClient {
   /// ev=nil: auto-select (fuel first, EV fallback, cached per VIN); true=EV; false=fuel.
   public func state(vin: String, ev: Bool? = nil) async throws -> JSON {
     try begin(); defer { active = false }
-    try Self.checkVIN(vin)
-    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    let vehicle = try await requireVehicle(vin)
+    if try Self.isNTSP(vehicle) { return try await ntspState(vin: vin) }
     let paths: [String]
     if let forced = ev { paths = [forced ? Self.stateEVPath : Self.statePath] }
     else if let cached = statePaths[vin] { paths = [cached, cached == Self.statePath ? Self.stateEVPath : Self.statePath] }
@@ -81,8 +88,7 @@ public actor JetourSTSPClient {
 
   public func permissions(vin: String) async throws -> JSON {
     try begin(); defer { active = false }
-    try Self.checkVIN(vin)
-    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    try await requireSTSPVehicle(vin)
     let result = try await request(Self.permissionsPath,
       body: .object(["userId": authenticated["userId"], "vin": .string(vin)]), key: sessionKey())
     guard result.object != nil, result["vin"] == .null || result["vin"] == .string(vin) else { throw CheryError.protocolError }
@@ -99,8 +105,7 @@ public actor JetourSTSPClient {
 
   public func scenes(vin: String) async throws -> JSON {
     try begin(); defer { active = false }
-    try Self.checkVIN(vin)
-    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    try await requireSTSPVehicle(vin)
     let result = try await request(Self.scenesPath, body: .object(["userId": authenticated["userId"],
       "vin": .string(vin)]), key: sessionKey())
     guard result["vin"] == .null || result["vin"] == .string(vin) else { throw CheryError.protocolError }; return result
@@ -128,7 +133,7 @@ public actor JetourSTSPClient {
     guard Self.validCredential(action) else { throw CheryError.invalidInput }
     let outer = try STSP.rawBody(command, modelCode: modelCode, pcode: pcode)
     try begin(); defer { active = false }
-    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    try await requireSTSPVehicle(vin)
     let pending = CommandTicket(vin: vin, seq: "", action: "jetour:" + action, accepted: false, platform: 2)
     var body = outer
     body["vin"] = .string(vin); body["userId"] = authenticated["userId"]
@@ -148,8 +153,7 @@ public actor JetourSTSPClient {
   }
   private func receipt(_ ticket: CommandTicket) async throws -> CommandResult {
     guard ticket.platform == 2, ticket.action.hasPrefix("jetour:"), Self.validCredential(ticket.seq), ticket.seq != "0" else { throw CheryError.invalidInput }
-    try Self.checkVIN(ticket.vin)
-    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(ticket.vin) }) else { throw CheryError.authentication }
+    try await requireSTSPVehicle(ticket.vin)
     let value = try await request(Self.resultPath, body: .object(["userId": authenticated["userId"],
       "vin": .string(ticket.vin), "sendId": .string(ticket.seq)]), key: sessionKey())
     guard case .string(let status) = value["status"], !status.isEmpty else { throw CheryError.protocolError }
@@ -226,6 +230,57 @@ public actor JetourSTSPClient {
     let merged = try Self.mergeVehicles(raw)
     discovered = merged
     return merged
+  }
+
+  private func requireVehicle(_ vin: String) async throws -> JSON {
+    try Self.checkVIN(vin)
+    guard let row = try await fetchVehicles().first(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    return row
+  }
+  private func requireSTSPVehicle(_ vin: String) async throws {
+    let vehicle = try await requireVehicle(vin)
+    guard try !Self.isNTSP(vehicle) else { throw CheryError.unsupported }
+  }
+  private static func isNTSP(_ vehicle: JSON) throws -> Bool {
+    switch vehicle["platform"] {
+    case .string("0"), .number(0): return true
+    case .null, .string("2"), .number(2): return false
+    default: throw CheryError.unsupported
+    }
+  }
+  private func ntspState(vin: String) async throws -> JSON {
+    let profile = configuration["jetour_ntsp"]
+    guard profile.object != nil, case .string(let base) = profile["base_url"],
+          let url = URLComponents(string: base), url.scheme == "https", !(url.host ?? "").isEmpty,
+          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+          url.path.isEmpty || url.path == "/", profile["brand"] == .string("jetour"),
+          case .string(let secret) = profile["app_secret"], Self.validCredential(secret),
+          let endpoint = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/asd/v1/rt/data")
+    else { throw CheryError.invalidInput }
+    let body: [String: JSON] = ["vin": .string(vin)]
+    let stamp = String(Int64(Date().timeIntervalSince1970 * 1000))
+    let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    let headers = ["Content-Type":"application/json", "userId":authenticated["userId"].text,
+      "Authorization":token, "x-App-Id":"jetour", "x-App-Sys":"Android", "x-App-Sys-Version":"33",
+      "x-Mobile-Model":"CheryVehicleSDK", "timestamp":stamp, "nonce":nonce,
+      "sign":try ProtocolCrypto.sign(body, secret:secret, nonce:nonce, timestamp:stamp, brand:"jetour")]
+    let response = try await transport.request(method:"POST", url:endpoint, headers:headers,
+      body:JSON.object(body).compact(), timeout:timeout)
+    if response.status == 401 { authenticated = .null; discovered = []; throw CheryError.authentication }
+    guard (200...299).contains(response.status) else { throw CheryError.http(response.status) }
+    guard response.body.utf8.count <= 1_048_576, let envelope = try? JSON.parse(response.body), envelope.object != nil else { throw CheryError.protocolError }
+    guard envelope["code"].text == "000000" else {
+      let message = ["message","msg","description"].compactMap { field -> String? in
+        guard case .string(let text) = envelope[field], !text.isEmpty else { return nil }; return text
+      }.first ?? ""
+      throw JetourNTSPError(code:envelope["code"].text, serverMessage:message)
+    }
+    let result: JSON
+    if case .string(let text) = envelope["body"] {
+      guard let parsed = try? JSON.parse(text) else { throw CheryError.protocolError }; result = parsed
+    } else { result = envelope["body"] }
+    guard result.object != nil, result["vin"] == .string(vin) else { throw CheryError.protocolError }
+    return result
   }
 
   static func mergeVehicles(_ raw: JSON) throws -> [JSON] {

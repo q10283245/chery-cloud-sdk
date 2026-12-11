@@ -18,8 +18,28 @@ foreach($vectors['normalizationCases'] as $row){$value=JetourStspClient::normali
 final class JetourStspFakeTransport implements Transport {
  public int $calls=0;public int $auths=0;public int $states=0;public string $token='fixture-token';public string $device='fixture-device';public string $mode='';public int $controls=0;public array $lastAuth=[];
  public array $stateByPath=[];public array $headersLog=[];public array $routes=[];
+ public mixed $platform=null;public bool $hasPlatform=false;public int $ntspCalls=0;public string $ntspMode='';
  public function __construct(public OpenSSLAsymmetricKey $private){}
  public function request(string $method,string $url,array $headers,?string $body,float $timeout):array {
+  if(parse_url($url,PHP_URL_HOST)==='ntsp.example.invalid'){
+   $this->calls++;$this->ntspCalls++;jetourCheck($method==='POST'&&parse_url($url,PHP_URL_PATH)==='/asd/v1/rt/data','NTSP exact route');
+   $data=json_decode($body,true,512,JSON_THROW_ON_ERROR);jetourCheck($data===['vin'=>'LVVTEST0000000001'],'NTSP body only VIN');
+   foreach(['userId'=>'user-'.$this->token,'Authorization'=>$this->token,'x-App-Id'=>'jetour','x-App-Sys'=>'Android','x-App-Sys-Version'=>'33','x-Mobile-Model'=>'CheryVehicleSDK','Content-Type'=>'application/json; charset=utf-8'] as $name=>$value){jetourCheck(($headers[$name]??null)===$value,'NTSP header '.$name);}
+   foreach(['Access_token','tenantId','channelCode','channel_code','X-BIZ-BRAND'] as $name){jetourCheck(!array_key_exists($name,$headers),'no STSP header on NTSP '.$name);}
+   jetourCheck(strlen($headers['nonce'])===32&&$headers['sign']===Crypto::sign($data,'synthetic-jetour-ntsp-secret',$headers['nonce'],$headers['timestamp'],'jetour'),'NTSP runtime signature');
+   if($this->ntspMode==='401'){return ['status'=>401,'body'=>'{}'];}
+   if($this->ntspMode==='business'){return ['status'=>200,'body'=>'{"code":"401999","msg":"synthetic refusal","body":{}}'];}
+   if($this->ntspMode==='business-message'){return ['status'=>200,'body'=>'{"code":"401999","message":"message refusal","msg":"","description":"description refusal"}'];}
+   if($this->ntspMode==='business-priority'){return ['status'=>200,'body'=>'{"code":"401999","message":"message refusal","msg":"msg refusal","description":"description refusal"}'];}
+   if($this->ntspMode==='business-msg'){return ['status'=>200,'body'=>'{"code":"401999","message":false,"msg":"msg refusal"}'];}
+   if($this->ntspMode==='business-description'){return ['status'=>200,'body'=>'{"code":"401999","message":"","msg":44,"description":"description refusal"}'];}
+   if($this->ntspMode==='oversize-envelope'){return ['status'=>200,'body'=>Crypto::json(['code'=>'000000','body'=>['vin'=>$data['vin']],'padding'=>str_repeat('车',intdiv(1024*1024,3)+1)])];}
+   $value=['vin'=>$data['vin'],'doorLock'=>'0','frontLeftDoor'=>'1','onlineState'=>'1'];
+   $value=match($this->ntspMode){
+    'string'=>Crypto::json($value),'wrong-vin'=>['vin'=>'LVVTEST0000000002'],'null'=>null,'array'=>[],'string-array'=>'[]','malformed'=>'{','oversize'=>str_repeat('x',1024*1024+1),default=>$value,
+   };
+   return ['status'=>200,'body'=>Crypto::json(['code'=>'000000','body'=>$value])];
+  }
   $this->calls++;jetourCheck($method==='POST'&&parse_url($url,PHP_URL_HOST)==='jetour.invalid','fixed HTTPS endpoint');
   $this->headersLog[]=$headers;$this->routes[]=parse_url($url,PHP_URL_PATH);
   foreach(['tenantId','channelCode','channel_code','X-BIZ-BRAND'] as $field){jetourCheck(($headers[$field]??null)==='jetour','runtime brand '.$field);}
@@ -37,11 +57,11 @@ final class JetourStspFakeTransport implements Transport {
    jetourCheck($data===['brandCode'=>'JETOUR','userId'=>'user-'.$this->token],'list identity');
    $value=['bindDtos'=>[['vin'=>'LVVTEST0000000001','modelCode'=>'bound']],
        'grantDtos'=>[['vin'=>'LVVTEST0000000001','modelCode'=>'grant','nickname'=>'shared-only'],['vin'=>'LVVTEST0000000002']]];
+   if($this->hasPlatform){$value['bindDtos'][0]['platform']=$this->platform;}
    if($this->mode==='duplicate'){$value['bindDtos'][]=$value['bindDtos'][0];}
   }elseif(str_ends_with($path,'queryVehStatus')||str_ends_with($path,'queryVehStatusEV')){
    $this->states++;$value=['vin'=>$this->mode==='wrong-vin'?'LVVTEST0000000003':$data['vin'],'lockParameter'=>true,'unlockStatus'=>'1','soc'=>null,'trunkDoor'=>'2'];
    if(array_key_exists($path,$this->stateByPath)){$value=$this->stateByPath[$path];}
-  }elseif(str_ends_with($path,'remoteControl')){$this->controls++;jetourCheck($data['modelCode']==='fixture-model','explicit model');if($this->mode==='lost'){throw new \CheryVehicleSDK\TransportException('synthetic lost response');}$value=['sendId'=>$this->mode==='bad-ack'?'':'fixture-command'];
   }elseif(str_ends_with($path,'remoteControl')){$this->controls++;if($this->mode==='control-password'){jetourCheck($data['pcode']==='654321','control credential forwarded');return ['status'=>200,'body'=>'{"status":"FAILED","errorCode":"508","errorMessage":"车控密码错误"}'];}jetourCheck($data['modelCode']==='fixture-model','explicit model');if($this->mode==='lost'){throw new \CheryVehicleSDK\TransportException('synthetic lost response');}$value=['sendId'=>$this->mode==='bad-ack'?'':'fixture-command'];
   }elseif(str_ends_with($path,'/remote/result')){$value=['sendId'=>$this->mode==='mismatch'?'other':$data['sendId'],'vin'=>$data['vin'],'status'=>$this->mode==='failed'?'CMD_FAILED':'CMD_SUCCEED','failedReason'=>'synthetic refusal'];
   }elseif(str_ends_with($path,'getSceneControlTask')){$value=['vin'=>$data['vin'],'tasks'=>[]];
@@ -57,6 +77,7 @@ final class JetourStspFakeTransport implements Transport {
 }
 $private=openssl_pkey_new(['private_key_bits'=>2048,'private_key_type'=>OPENSSL_KEYTYPE_RSA]);$details=openssl_pkey_get_details($private);
 $config=['base_url'=>'https://jetour.invalid','app_id'=>'fixture-app','app_secret'=>'fixture-secret','public_key_base64'=>preg_replace('/-----[^-]+-----|\s/','',$details['key']),'brand'=>'chery'];
+$config['jetour_ntsp']=['base_url'=>'https://ntsp.example.invalid','brand'=>'jetour','app_secret'=>'synthetic-jetour-ntsp-secret'];
 $http=new JetourStspFakeTransport($private);$client=new JetourStspClient($http->token,$http->device,$http,20,$config);
 jetourCheck($http->calls===0,'constructor has no network side effect');
 $rows=$client->vehicles();jetourCheck(count($rows)===2&&$rows[0]['modelCode']==='bound'&&$rows[0]['jetourListSources']===['bound','granted']&&$rows[1]['jetourListSources']===['granted'],'bound and shared rows merge');
@@ -108,4 +129,36 @@ $fake->token='synthetic-next-token';$boundClient->updateCredentials($fake->token
 $boundClient->setControlCredential('synthetic-control-B');$boundClient->setControlCredential(null);$submit(null);
 $boundClient->setControlCredential('synthetic-control-B');$fake->device='synthetic-next-device';$boundClient->updateCredentials($fake->token,$fake->device);$submit(null);
 $http->mode='control-password';$before=$http->controls;try{$client->submitControl('LVVTEST0000000001','lock',['lockType'=>'0'],'fixture-model','654321');throw new RuntimeException('Expected 508');}catch(BusinessException $error){jetourCheck($error->businessCode==='508'&&$error->serverMessage==='车控密码错误'&&$http->controls===$before+1,'508 is definite business error without retry');}
+
+$ntspVector=json_decode(file_get_contents(__DIR__.'/jetour_ntsp_vectors.json'),true,512,JSON_THROW_ON_ERROR);
+jetourCheck(Crypto::sign($ntspVector['request']['body'],$ntspVector['profile']['app_secret'],$ntspVector['request']['nonce'],$ntspVector['request']['timestamp'],$ntspVector['profile']['brand'])===$ntspVector['request']['sign'],'shared NTSP signature');
+jetourCheck((STSP::defaults()['jetour_ntsp']['brand']??null)==='jetour','bundled NTSP profile');
+$ntspHttp=new JetourStspFakeTransport($private);$ntspClient=new JetourStspClient($ntspHttp->token,$ntspHttp->device,$ntspHttp,20,$config);$ntspHttp->hasPlatform=true;
+foreach(['0',0,0.0] as $platform){$ntspHttp->platform=$platform;$value=$ntspClient->state('LVVTEST0000000001');jetourCheck($value===['vin'=>'LVVTEST0000000001','doorLock'=>'0','frontLeftDoor'=>'1','onlineState'=>'1'],'raw NTSP state without STSP normalization');}
+$ntspHttp->ntspMode='string';jetourCheck($ntspClient->state('LVVTEST0000000001')===$value,'NTSP JSON-string body');
+foreach([null,'2',2,2.0] as $platform){$ntspHttp->platform=$platform;jetourCheck($ntspClient->state('LVVTEST0000000001')['doorLock']==='0','legacy STSP platform');}
+$ntspHttp->hasPlatform=false;$ntspClient->state('LVVTEST0000000001');jetourCheck($ntspHttp->ntspCalls===4&&$ntspHttp->states===5&&$ntspHttp->auths===1,'fresh list dispatch and shared auth');
+foreach([true,false,1,3,'1','3','garbage','0.0',0.5,[],new stdClass] as $platform){$ntspHttp->hasPlatform=true;$ntspHttp->platform=$platform;$before=$ntspHttp->ntspCalls+$ntspHttp->states;jetourReject(fn()=>$ntspClient->state('LVVTEST0000000001'),'unsupported vehicle platform');jetourCheck($ntspHttp->ntspCalls+$ntspHttp->states===$before,'unsupported platform sends no state');}
+$ntspHttp->platform='0';$before=$ntspHttp->ntspCalls;
+jetourReject(fn()=>$ntspClient->state('LVVTEST0000000003'),'foreign NTSP VIN');jetourCheck($ntspHttp->ntspCalls===$before,'foreign VIN sends no NTSP');
+jetourReject(fn()=>$ntspClient->permissions('LVVTEST0000000001'),'NTSP permissions unsupported');
+jetourReject(fn()=>$ntspClient->scenes('LVVTEST0000000001'),'NTSP scenes unsupported');
+jetourReject(fn()=>$ntspClient->submitControl('LVVTEST0000000001','lock',['lockType'=>'0'],'fixture-model'),'NTSP STSP control unsupported');
+jetourReject(fn()=>$ntspClient->commandResult(new \CheryVehicleSDK\CommandTicket('LVVTEST0000000001','fixture-command','jetour:lock',true,2)),'NTSP STSP receipt unsupported');
+jetourCheck($ntspHttp->controls===0&&$ntspHttp->ntspCalls===$before,'NTSP operations send no wrong request');
+foreach(['wrong-vin','null','array','string-array','malformed','oversize','oversize-envelope','business','business-message','business-priority','business-msg','business-description','401'] as $mode){
+ $ntspHttp->ntspMode=$mode;$before=$ntspHttp->ntspCalls;
+ try{$ntspClient->state('LVVTEST0000000001');throw new RuntimeException('NTSP failure accepted');}catch(SdkException $error){
+  $expectedMessage=['business'=>'synthetic refusal','business-message'=>'message refusal','business-priority'=>'message refusal','business-msg'=>'msg refusal','business-description'=>'description refusal'][$mode]??null;
+  if($expectedMessage!==null){jetourCheck($error instanceof BusinessException&&$error->businessCode==='401999'&&$error->serverMessage===$expectedMessage,'NTSP business details retained');}
+  if($mode==='401'){jetourCheck($error instanceof \CheryVehicleSDK\HttpException&&$error->httpStatus===401&&$ntspHttp->auths===1,'NTSP HTTP401 no retry');}
+ }
+ jetourCheck($ntspHttp->ntspCalls===$before+1&&$ntspHttp->states===5,'NTSP no retry or STSP fallback');
+}
+$ntspHttp->ntspMode='';$ntspClient->state('LVVTEST0000000001');jetourCheck($ntspHttp->auths===2,'401 invalidates derived auth');
+foreach([null,['base_url'=>'http://ntsp.example.invalid','brand'=>'jetour','app_secret'=>'x'],['base_url'=>'https://ntsp.example.invalid','brand'=>'chery','app_secret'=>'x'],['base_url'=>'https://ntsp.example.invalid','brand'=>'jetour','app_secret'=>'']] as $profile){
+ $override=$config;if($profile===null){unset($override['jetour_ntsp']);}else{$override['jetour_ntsp']=$profile;}
+ $invalidHttp=new JetourStspFakeTransport($private);$invalidHttp->hasPlatform=true;$invalidHttp->platform='0';$invalidClient=new JetourStspClient($invalidHttp->token,$invalidHttp->device,$invalidHttp,20,$override);
+ jetourReject(fn()=>$invalidClient->state('LVVTEST0000000001'),'invalid NTSP profile');jetourCheck($invalidHttp->ntspCalls===0,'invalid profile never sends NTSP request');
+}
 echo 'PASS: '.$jetourChecks." Jetour STSP checks\n";
