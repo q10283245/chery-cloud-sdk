@@ -21,7 +21,7 @@ points = detail.get('points', []) if isinstance(detail, dict) else []
 
 Swift：`try await client.lastTripDetail(vin: selectedVIN)`；Go：`client.LastTripDetail(ctx, selectedVIN)`；PHP：`$client->lastTripDetail($vin)`；Kotlin：`client.lastTripDetail(vin)`；ArkTS：`await client.lastTripDetail(vin)`。各端其他两个方法同表。同步 SDK 请在后台执行网络调用。
 
-本轮已用正常账号和绑定 DTSP 车辆验证三个新 Python 公共方法，详情取得64个坐标点。其余五端用合成响应验证路径、请求体和返回透传；不表示已在所有车型验证。按日行程、历史分页及智云行程尚未封装；现有 NTSP 底层查询入口保留。
+本轮已用正常账号和绑定 DTSP 车辆验证三个新 Python 公共方法，详情取得64个坐标点。其余五端用合成响应验证路径、请求体和返回透传；不表示已在所有车型验证。Go 已另补单日查询，见下节；历史分页及智云行程尚未封装，现有 NTSP 底层查询入口保留。
 
 ## 行程角色权限
 
@@ -46,3 +46,19 @@ Swift：`try await client.lastTripDetail(vin: selectedVIN)`；Go：`client.LastT
 Python：`client.state(vin).values.get('averageFuel')`；Swift：`try await client.state(vin: vin)` 返回 JSON 的 averageFuel；Go：`state.Values["averageFuel"]`；PHP：`$state->values['averageFuel'] ?? null`；Kotlin：车况 JSONObject 的 opt("averageFuel")；ArkTS：原始车况对象的 averageFuel。
 
 本轮该 DTSP 车辆实际返回 averageFuel字符串8.6、oilSurplus字符串14。SDK保留原值，本次未验证油耗单位或针对各车型做数值转换。智云仍通过原始 vehicleState 返回字段；既有 normalizeZhiyunState 不新增油耗字段。
+
+## Go 单日查询与记录开关
+
+Go 新增两个显式方法，仅用于当前账号车辆列表内的 DTSP 车辆（platform=1）：
+
+```go
+day, err := client.OneDayTrips(ctx, selectedVIN, "2026-12-12")
+// 只在用户明确操作时调用：1 开启记录，0 关闭记录。
+result, err := client.SwitchOperate(ctx, selectedVIN, 1)
+```
+
+`OneDayTrips` 调用 `/cheryAppData/vehicleTripRecord/oneDay`，请求体为所选 VIN 与 `searchDate`。日期必须是有效的 `yyyy-MM-dd`；不完整日期或不存在的日期在联网前报错。
+
+`SwitchOperate` 是主动写操作，调用 `/cheryAppData/vehicleTripRecord/switchOperate`，传入 VIN、当前登录态的 `dtspUserId` 和整数 `switchState`（仅 0/1）。它不是权限查询；只读方法不会隐式调用它，也不会自动开启记录或位置开关。服务端错误原样返回，响应丢失时不自动重发，应先读取 `TripRecordState` 核对状态。
+
+两个方法返回服务端原始 JSON，不推断轨迹单位、坐标系或是否已经保存历史记录。本次通过离线合成 transport 校验正常请求、日期与开关非法输入、身份和单次发送；尚未以真实账号验收这两个新增路由。其他五端未新增同名方法。
