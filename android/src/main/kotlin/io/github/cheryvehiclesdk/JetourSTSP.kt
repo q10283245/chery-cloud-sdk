@@ -36,6 +36,12 @@ class JetourSTSPClient(
     private val random = SecureRandom()
     private var pcodeToken: String = pcodeToken
     private val statePaths = mutableMapOf<String, String>()
+    private var ntspCredential = ""
+    private var ntspCredentialDeadline: Long? = null
+    private var ntspCredentialGeneration = 0L
+    private var sessionGeneration = 0L
+    private var lastNTSPSequence = 0L
+    private var closed = false
 
     init {
         require((pcodeToken.isEmpty() || validCredential(pcodeToken, 4096)) && validCredential(sdkToken) && validCredential(deviceId) && timeoutMillis in 1..120_000)
@@ -47,7 +53,9 @@ class JetourSTSPClient(
 
     @Synchronized fun updateCredentials(sdkToken: String, deviceId: String) = operation {
         require(validCredential(sdkToken) && validCredential(deviceId))
-        if (token != sdkToken || device != deviceId) pcodeToken = ""
+        if (token != sdkToken || device != deviceId) {
+            pcodeToken = ""; clearNTSPCredential(); sessionGeneration++
+        }
         token = sdkToken; device = deviceId; authenticated = null; discovered = emptyList(); statePaths.clear()
     }
     /** Returns userId only; session AES material remains private. */
@@ -142,6 +150,100 @@ class JetourSTSPClient(
         else -> throw CheryException("unsupported")
     }
     private fun ntspState(vin: String): JSONObject {
+        val result = ntspRequest("/asd/v1/rt/data",JSONObject().put("vin",vin)) ?: throw CheryException("protocol")
+        if (result.opt("vin") != vin) throw CheryException("protocol")
+        return result
+    }
+
+    /** Imports a normally verified opaque token in memory. Zero TTL permits one submission. */
+    @Synchronized fun setNTSPControlCredential(value: String, expiresInMs: Long = 0) = operation {
+        if ((value.isNotEmpty() && !validNTSPCredential(value)) || expiresInMs !in 0..604_800_000L) throw CheryException("invalid_input")
+        storeNTSPCredential(value,expiresInMs)
+    }
+    @Synchronized fun close() {
+        closed = true; sessionGeneration++; clearNTSPCredential()
+        authenticated = null; discovered = emptyList(); statePaths.clear(); pcodeToken = ""
+    }
+    /** Normal X509 RSA/PIN exchange only; returns cache metadata, never the token. */
+    @Synchronized fun verifyNTSPControlPassword(vin: String, password: String): JSONObject = operation {
+        clearNTSPCredential()
+        if (password.isEmpty() || password.toByteArray(Charsets.UTF_8).size > 64 || password.any { it.code !in 33..126 }) throw CheryException("invalid_input")
+        requireNTSPVehicle(vin)
+        val generation = sessionGeneration
+        val publicData = ntspRequest("/asd/v1/password/getPublicKey",JSONObject().put("channelCode","jetour")) ?: throw CheryException("protocol")
+        val encoded = publicData.opt("publicKey") as? String ?: throw CheryException("protocol")
+        val key = ntspPublicKey(encoded)
+        val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        cipher.init(Cipher.ENCRYPT_MODE,key)
+        val encrypted = Base64.getEncoder().encodeToString(cipher.doFinal(password.toByteArray(Charsets.UTF_8)))
+        val result = ntspRequest("/asd/v1/password/valid",JSONObject().put("tid",authenticated!!.getString("userId"))
+            .put("channelCode","jetour").put("password",encrypted).put("type",0)) ?: throw CheryException("protocol")
+        if (closed || generation != sessionGeneration) throw CheryException("authentication")
+        val credential = result.opt("jtwToken") as? String ?: throw CheryException("protocol")
+        if (!validNTSPCredential(credential)) throw CheryException("protocol")
+        val ttl = ntspCacheTTL(result.opt("expiresIn"))
+        storeNTSPCredential(credential,ttl)
+        JSONObject().put("cache_expires_in_ms",ttl).put("reusable",ttl > 0)
+    }
+    /** Original three fixed-body controls, with the same public signature. */
+    @Synchronized fun submitNTSPControl(vin: String, action: String, beforeSubmit: ((CommandTicket) -> Unit)? = null): CommandTicket {
+        checkVIN(vin)
+        if (action !in NTSP_ACTIONS) throw CheryException("unsupported")
+        val path = if(action == "find_car") "/asc/v1/vc/findCar" else "/asc/v1/vc/lockControl"
+        val params = if(action == "find_car") JSONObject().put("controlType",1) else JSONObject().put("lockType",if(action == "lock") "0" else "1")
+        return submitNTSP(vin,action,path,params,beforeSubmit)
+    }
+    /** One catalog action, using existing schema and semantic validation. No hardware inference. */
+    @Synchronized fun submitNTSPCommand(vin: String, action: String, params: JSONObject = JSONObject(), beforeSubmit: ((CommandTicket) -> Unit)? = null): CommandTicket {
+        checkVIN(vin)
+        val prepared = ControlCatalog.prepare(action,params)
+        CheryClient.validateControl(action,prepared)
+        // Retain the stricter 0/1 engine/tailgate contract without changing CheryClient behavior.
+        if(action in setOf("engine","tailgate")) require(prepared.opt("controlType") in setOf("0","1"))
+        val path = ControlCatalog.paths[action] ?: throw CheryException("unsupported")
+        return submitNTSP(vin,action,path,prepared,beforeSubmit)
+    }
+    private fun submitNTSP(vin: String, action: String, path: String, params: JSONObject, beforeSubmit: ((CommandTicket) -> Unit)?): CommandTicket = operation {
+        requireNTSPVehicle(vin)
+        val credential = currentNTSPCredential()
+        val credentialGeneration = ntspCredentialGeneration; val generation = sessionGeneration
+        val user = authenticated!!.getString("userId")
+        lastNTSPSequence = maxOf(System.currentTimeMillis(),lastNTSPSequence + 1)
+        val pending = CommandTicket(vin,"$vin-$lastNTSPSequence","jetour-ntsp:$action",accepted=false,platform=0)
+        val body = JSONObject(params.toString()).put("vin",vin).put("seq",pending.seq).put("clientType",1)
+        val prepared = prepareNTSPRequest(path,body,credential)
+        beforeSubmit?.invoke(pending)
+        if (closed || sessionGeneration != generation || authenticated?.opt("userId") != user ||
+            ntspCredentialGeneration != credentialGeneration || currentNTSPCredential() != credential) throw CheryException("authentication")
+        if (ntspCredentialDeadline == null) clearNTSPCredential()
+        try {
+            sendNTSPRequest(prepared,setOf("000000","A00079"),requireHTTP200=true)
+            CommandTicket(vin,pending.seq,pending.action,platform=0)
+        } catch (error: JetourNTSPException) { throw error }
+        catch (error: CheryException) {
+            if (error.kind == "authentication") throw error
+            throw CheryException("uncertain",ticket=pending)
+        } catch (_: Exception) { throw CheryException("uncertain",ticket=pending) }
+    }
+    private fun requireNTSPVehicle(vin: String) {
+        if (!isNTSP(authorizedVehicle(vin))) throw CheryException("unsupported")
+    }
+    private fun clearNTSPCredential() {
+        ntspCredential = ""; ntspCredentialDeadline = null; ntspCredentialGeneration++
+    }
+    private fun storeNTSPCredential(value: String, expiresInMs: Long) {
+        clearNTSPCredential(); ntspCredential = value
+        if (value.isNotEmpty() && expiresInMs > 0) ntspCredentialDeadline = System.nanoTime() + expiresInMs * 1_000_000
+    }
+    private fun currentNTSPCredential(): String {
+        if (ntspCredentialDeadline?.let { System.nanoTime() - it >= 0 } == true) clearNTSPCredential()
+        if (ntspCredential.isEmpty()) throw CheryException("authentication")
+        return ntspCredential
+    }
+    private data class NTSPWire(val url: String, val headers: Map<String,String>, val body: String)
+    private fun prepareNTSPRequest(path: String, body: JSONObject, credential: String? = null): NTSPWire {
+        if ((path !in NTSP_CONTROL_PATHS && path !in setOf("/asd/v1/rt/data","/asd/v1/password/getPublicKey","/asd/v1/password/valid","/asd/v1/vehicle/control/result")) ||
+            (credential != null && path !in NTSP_CONTROL_PATHS)) throw CheryException("unsupported")
         val profile = settings.optJSONObject("jetour_ntsp") ?: throw CheryException("invalid_input")
         val base = profile.opt("base_url") as? String ?: throw CheryException("invalid_input")
         val secret = profile.opt("app_secret") as? String ?: throw CheryException("invalid_input")
@@ -149,37 +251,55 @@ class JetourSTSPClient(
         if (endpoint.scheme != "https" || endpoint.host.isNullOrEmpty() || endpoint.rawUserInfo != null ||
             endpoint.rawQuery != null || endpoint.rawFragment != null || endpoint.path !in listOf("", "/") ||
             profile.opt("brand") != "jetour" || !validCredential(secret)) throw CheryException("invalid_input")
-        val body = JSONObject().put("vin",vin)
         val stamp = System.currentTimeMillis().toString()
         val nonce = java.util.UUID.randomUUID().toString().replace("-","")
-        val headers = mapOf("Content-Type" to "application/json", "userId" to authenticated!!.getString("userId"),
+        val headers = mutableMapOf("Content-Type" to "application/json", "userId" to authenticated!!.getString("userId"),
             "Authorization" to token, "x-App-Id" to "jetour", "x-App-Sys" to "Android", "x-App-Sys-Version" to "33",
             "x-Mobile-Model" to "CheryVehicleSDK", "timestamp" to stamp, "nonce" to nonce,
             "sign" to ProtocolCrypto.sign(body,secret,nonce,stamp,"jetour"))
-        val response = transport.request("POST",base.trimEnd('/') + "/asd/v1/rt/data",headers,body.toString(),timeoutMillis)
-        if (response.status == 401) { authenticated = null; discovered = emptyList(); throw CheryException("authentication") }
-        if (response.status !in 200..299) throw CheryException("http",response.status.toString())
+        if (credential != null) headers["x-Rc-Pwd"] = credential
+        return NTSPWire(base.trimEnd('/') + path,headers,body.toString())
+    }
+    private fun ntspRequest(path: String, body: JSONObject, requestTimeout: Int = timeoutMillis): JSONObject? =
+        sendNTSPRequest(prepareNTSPRequest(path,body),requestTimeout=requestTimeout)
+    private fun sendNTSPRequest(wire: NTSPWire, acceptedCodes: Set<String> = setOf("000000"), requireHTTP200: Boolean = false,
+                                requestTimeout: Int = timeoutMillis): JSONObject? {
+        val response = transport.request("POST",wire.url,wire.headers,wire.body,requestTimeout)
+        if (response.status == 401) { authenticated = null; discovered = emptyList(); clearNTSPCredential(); sessionGeneration++; throw CheryException("authentication") }
+        if (response.status !in 200..299 || (requireHTTP200 && response.status != 200)) throw CheryException("http",response.status.toString())
         if (response.body.toByteArray(Charsets.UTF_8).size > 1_048_576) throw CheryException("protocol")
         try {
             val envelope = JSONObject(response.body)
-            if (envelope.opt("code") != "000000") {
+            val code = (envelope.opt("code") as? String)?.takeIf { it.isNotEmpty() } ?: throw CheryException("protocol")
+            if (code !in acceptedCodes) {
                 val message = listOf("message","msg","description").firstNotNullOfOrNull { (envelope.opt(it) as? String)?.takeIf(String::isNotEmpty) } ?: ""
-                throw JetourNTSPException(envelope.optString("code"),message)
+                throw JetourNTSPException(code,message)
             }
-            val result = when (val value = envelope.opt("body")) {
+            // Control ACKs depend on the outer code; attached body data is not a receipt.
+            if (requireHTTP200) return null
+            return when (val value = envelope.opt("body")) {
+                null,JSONObject.NULL,"" -> null
                 is JSONObject -> value
                 is String -> JSONObject(value)
                 else -> throw CheryException("protocol")
             }
-            if (result.opt("vin") != vin) throw CheryException("protocol")
-            return result
         } catch (error: CheryException) { throw error }
         catch (error: JetourNTSPException) { throw error }
         catch (_: Exception) { throw CheryException("protocol") }
     }
 
+    private fun ntspReceipt(ticket: CommandTicket, requestTimeout: Int): CommandResult {
+        checkVIN(ticket.vin)
+        if (ticket.platform != 0 || !ticket.action.startsWith("jetour-ntsp:") || ticket.action.removePrefix("jetour-ntsp:") !in NTSP_RECEIPT_ACTIONS ||
+            ticket.seq.toByteArray(Charsets.UTF_8).size > 64 || !ticket.seq.startsWith(ticket.vin + "-") ||
+            !ticket.seq.removePrefix(ticket.vin + "-").matches(Regex("[0-9]+"))) throw CheryException("invalid_input")
+        requireNTSPVehicle(ticket.vin)
+        return ntspResult(ntspRequest("/asd/v1/vehicle/control/result",JSONObject().put("vin",ticket.vin).put("seq",ticket.seq),requestTimeout),ticket)
+    }
+
     @Synchronized fun commandResult(ticket: CommandTicket): CommandResult = operation { receipt(ticket, timeoutMillis) }
     private fun receipt(ticket: CommandTicket, requestTimeout: Int): CommandResult {
+        if (ticket.platform == 0 || ticket.action.startsWith("jetour-ntsp:")) return ntspReceipt(ticket,requestTimeout)
         require(ticket.platform == 2 && ticket.action.startsWith("jetour:") && validCredential(ticket.seq) && ticket.seq != "0")
         requireVehicle(ticket.vin)
         val value = request(RESULT, vehicleBody(ticket.vin).put("sendId", ticket.seq),sessionKey(),requestTimeoutMillis=requestTimeout)
@@ -202,6 +322,7 @@ class JetourSTSPClient(
         throw CheryException("timeout", ticket = ticket)
     }
     private inline fun <T> operation(block: () -> T): T {
+        if (closed) throw CheryException("authentication")
         if (active) throw CheryException("busy")
         active = true
         try { return block() } finally { active = false }
@@ -250,7 +371,7 @@ class JetourSTSPClient(
         if (path == CONTROL && pcodeToken.isNotEmpty()) headers["pcode_token"] = pcodeToken
         val response = transport.request("POST",settings.getString("base_url") + path,
             headers,prepared,requestTimeoutMillis)
-        if (response.status == 401) { authenticated = null; discovered = emptyList(); throw CheryException("authentication") }
+        if (response.status == 401) { authenticated = null; discovered = emptyList(); clearNTSPCredential(); sessionGeneration++; throw CheryException("authentication") }
         if (response.status !in 200..299) throw CheryException("http",response.status.toString())
         if (response.body.toByteArray(Charsets.UTF_8).size > 2_000_000) throw CheryException("protocol")
         try {
@@ -274,6 +395,43 @@ class JetourSTSPClient(
     }
 
     companion object {
+        private val NTSP_ACTIONS = setOf("find_car","lock","unlock")
+        private val NTSP_CONTROL_PATHS = ControlCatalog.paths.values.toSet()
+        private val NTSP_RECEIPT_ACTIONS = NTSP_ACTIONS + ControlCatalog.paths.keys
+        private fun validNTSPCredential(value: String): Boolean = value.isNotEmpty() && value.length <= 4096 && value.all { it.code in 33..126 }
+        internal fun ntspCacheTTL(value: Any?): Long {
+            val parsed = when(value) {
+                is String -> if(value.matches(Regex("[0-9]+"))) value.toLongOrNull() else null
+                is Number -> value.toDouble().let { if(it.isFinite() && it > 0 && it <= 604_800_000 && it % 1.0 == 0.0) it.toLong() else null }
+                else -> null
+            }
+            return parsed?.takeIf { it in 1..604_800_000L } ?: 0
+        }
+        internal fun ntspPublicKey(encoded: String): RSAPublicKey {
+            try {
+                if (encoded.length > 8192) throw CheryException("protocol")
+                val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(encoded.filterNot { it in " \t\r\n" }))) as RSAPublicKey
+                if (key.modulus.bitLength() !in 2048..4096) throw CheryException("protocol")
+                return key
+            } catch (error: CheryException) { throw error }
+            catch (_: Exception) { throw CheryException("protocol") }
+        }
+        internal fun ntspResult(body: JSONObject?, ticket: CommandTicket): CommandResult {
+            if (body == null || !body.has("content") || body.isNull("content")) return CommandResult("pending")
+            val content = body.optJSONObject("content") ?: throw CheryException("protocol")
+            if (content.has("vin") && content.opt("vin") != ticket.vin) throw CheryException("protocol")
+            val data = if (content.isNull("data") || !content.has("data")) null else content.optJSONObject("data") ?: throw CheryException("protocol")
+            if (data != null && data.has("seq") && data.opt("seq") != ticket.seq) throw CheryException("protocol")
+            if (content.optString("serviceType") == "5A02" || data == null || !data.has("seq") || data.isNull("seq")) return CommandResult("pending")
+            val result = data.optString("result","")
+            val status = when {
+                result in setOf("1","3","4","6") -> "failed"
+                result == "5" || (result == "2" && data.optString("hasAsy") == "1") -> "intermediate"
+                result == "2" -> "success"
+                else -> "pending"
+            }
+            return CommandResult(status,result,data.optJSONArray("reason") ?: JSONArray(),resultTime=data.optString("resultTime",""))
+        }
         private const val SCENES = "/app-vehicle/v1/appVehicle/getSceneControlTask"
         private const val CONTROL = "/app-vehicle/v1/appVehicle/remoteControl"
         private const val RESULT = "/app-vehicle/v1/appVehicle/remote/result"

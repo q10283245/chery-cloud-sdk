@@ -53,6 +53,7 @@ patterns={
  'literal_jwt':r'eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}',
  'private_key':r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',
  'personal_phone':r'(?<!\d)1[3-9]\d{9}(?!\d)',
+ 'personal_plate':r'(?<![\w])[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-Z][A-HJ-NP-Z0-9]{5,6}(?![A-Z0-9])',
  'literal_session_secret':r'''(?i)(?:accessToken|refreshToken|sdk_token|authorization|password)["']?\s*[:=]\s*["'][A-Za-z0-9._-]{25,}["']''',
  'local_home_path':r'/' + r'Users/[^/\s]+/',
 }

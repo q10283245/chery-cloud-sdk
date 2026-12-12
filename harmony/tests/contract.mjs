@@ -20,8 +20,8 @@ export const cryptoFramework={ createMd:(algorithm='SHA256')=>{let h=createHash(
 `;
 try {
   writeFileSync(join(dir,'adapter.mjs'),adapter);
-  for(const name of ['Protocol','ControlCatalogData','ControlCatalog','Controls','Routes','Client','Zhiyun','VehicleEnergy','ZhiyunResponses','VehicleCapabilities','QQLogin','STSP','STSPFeatures','VehicleHealth','SliderSession','CaptchaSolver','CheryFeatures']) {
-    let source=readFileSync(new URL(name+'.ets',root),'utf8').replace(/from '@kit\.[^']+'/g,"from './adapter.mjs'").replace(/from '\.\/(Protocol|Routes|Controls|Client|ControlCatalog|ControlCatalogData|VehicleEnergy|ZhiyunResponses|VehicleCapabilities|Zhiyun|QQLogin|STSP|STSPFeatures|VehicleHealth|SliderSession|CaptchaSolver|CheryFeatures)'/g,"from './$1.mjs'");
+  for(const name of ['Protocol','ControlCatalogData','ControlCatalog','NTSPControlValidation','Controls','Routes','Client','Zhiyun','VehicleEnergy','ZhiyunResponses','VehicleCapabilities','QQLogin','STSP','STSPFeatures','VehicleHealth','SliderSession','CaptchaSolver','CheryFeatures']) {
+    let source=readFileSync(new URL(name+'.ets',root),'utf8').replace(/from '@kit\.[^']+'/g,"from './adapter.mjs'").replace(/from '\.\/(Protocol|Routes|Controls|Client|ControlCatalog|ControlCatalogData|NTSPControlValidation|VehicleEnergy|ZhiyunResponses|VehicleCapabilities|Zhiyun|QQLogin|STSP|STSPFeatures|VehicleHealth|SliderSession|CaptchaSolver|CheryFeatures)'/g,"from './$1.mjs'");
     writeFileSync(join(dir,name+'.mjs'),ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText);
   }
   const {Config,Session,ProtocolCrypto:C,CommandTicket,CommandResult}=await import('file://'+join(dir,'Protocol.mjs'));

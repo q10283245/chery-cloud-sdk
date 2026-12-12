@@ -82,6 +82,9 @@ func (c *JetourSTSPClient) SubmitCommand(ctx context.Context, vin, action string
 	return ticket, nil
 }
 func (c *JetourSTSPClient) CommandResult(ctx context.Context, ticket Ticket) (Result, error) {
+	if ticket.Platform == 0 || strings.HasPrefix(ticket.Action, "jetour-ntsp:") {
+		return c.ntspCommandResult(ctx, ticket)
+	}
 	if ticket.Platform != 2 || !strings.HasPrefix(ticket.Action, "jetour:") || !jetourCredential(ticket.Seq, 256) || ticket.Seq == "0" {
 		return Result{}, fmt.Errorf("invalid Jetour ticket")
 	}

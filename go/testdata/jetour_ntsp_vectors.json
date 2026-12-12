@@ -25,5 +25,663 @@
     "timestamp": "1797114900560",
     "nonce": "syntheticJetourNtspNonce1234567890",
     "sign": "E924GZV4FMK+YCVVHB88SWSJBHZYUIK8EPYNU2UQ5FE="
-  }
+  },
+  "controls": [
+    {
+      "action": "find_car",
+      "path": "/asc/v1/vc/findCar",
+      "fields": {
+        "controlType": 1
+      },
+      "body": {
+        "vin": "LAAAAAAAAAAAAAAAA",
+        "seq": "LAAAAAAAAAAAAAAAA-1797114900560",
+        "clientType": 1,
+        "controlType": 1
+      },
+      "sign": "GUXYN4WENFXJBDFZHLDNH28RMVC1KNXJC2UQCEBB3/Q="
+    },
+    {
+      "action": "lock",
+      "path": "/asc/v1/vc/lockControl",
+      "fields": {
+        "lockType": "0"
+      },
+      "body": {
+        "vin": "LAAAAAAAAAAAAAAAA",
+        "seq": "LAAAAAAAAAAAAAAAA-1797114900560",
+        "clientType": 1,
+        "lockType": "0"
+      },
+      "sign": "PESK/K6WHSXUMLMLWDY3FA5P/Z4BWR45NPW21Z42HQ0="
+    },
+    {
+      "action": "unlock",
+      "path": "/asc/v1/vc/lockControl",
+      "fields": {
+        "lockType": "1"
+      },
+      "body": {
+        "vin": "LAAAAAAAAAAAAAAAA",
+        "seq": "LAAAAAAAAAAAAAAAA-1797114900560",
+        "clientType": 1,
+        "lockType": "1"
+      },
+      "sign": "4OAEM1CWW9KM7JXFVQQVMTO6ACCESOFJHRDVPA8XKO0="
+    }
+  ],
+  "control_receipts": [
+    {
+      "result": "2",
+      "hasAsy": "0",
+      "status": "success"
+    },
+    {
+      "result": "2",
+      "hasAsy": "1",
+      "status": "intermediate"
+    },
+    {
+      "result": "5",
+      "hasAsy": "0",
+      "status": "intermediate"
+    },
+    {
+      "result": "3",
+      "hasAsy": "0",
+      "status": "failed"
+    },
+    {
+      "result": "unknown",
+      "hasAsy": "0",
+      "status": "pending"
+    }
+  ],
+  "catalog_controls": [
+    {
+      "action": "air",
+      "path": "/asc/v1/vc/airControl",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "air_appointment_control",
+      "path": "/asc/v3/vc/ac/appoint",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "appointment_travel",
+      "path": "/asc/v1/vc/appointmentTravel",
+      "params": {
+        "mainSwitcher": "0"
+      },
+      "fields": {
+        "mainSwitcher": "0"
+      }
+    },
+    {
+      "action": "back_lock_control",
+      "path": "/asc/v1/vc/backLockControl",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "battery_appointment_control",
+      "path": "/asc/v3/vc/battery/keep",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "battery_equal",
+      "path": "/sacs/v1/vc/send/command",
+      "params": {
+        "value": "1"
+      },
+      "fields": {
+        "value": "1",
+        "code": "batteryEqualization"
+      }
+    },
+    {
+      "action": "battery_pack_heat",
+      "path": "/asc/v1/vc/batteryPackHeat",
+      "params": {
+        "switchState": "0"
+      },
+      "fields": {
+        "switchState": "0"
+      }
+    },
+    {
+      "action": "charge_appoint_control",
+      "path": "/asc/v1/vc/chargeAppointControl",
+      "params": {
+        "mainSwitch": 1
+      },
+      "fields": {
+        "mainSwitch": 1
+      }
+    },
+    {
+      "action": "charge_depth_control",
+      "path": "/asc/v1/vc/chargeDepthControl",
+      "params": {
+        "depth": "0"
+      },
+      "fields": {
+        "depth": "0"
+      }
+    },
+    {
+      "action": "charge_start_stop_control",
+      "path": "/asc/v1/vc/chargeStartStopControl",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "charging_flap_control",
+      "path": "/asc/v1/vc/chargingFlapControl",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "charging_gun_control",
+      "path": "/asc/v1/vc/chargingGunControl",
+      "params": {
+        "lockType": "0"
+      },
+      "fields": {
+        "lockType": "0"
+      }
+    },
+    {
+      "action": "cooling_control",
+      "path": "/asc/v1/vc/coolingControl",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "eagle_eye",
+      "path": "/asc/v1/vc/eagle/eye",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "eagle_eye_find_car",
+      "path": "/asc/v1/vc/findCar",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "engine",
+      "path": "/asc/v1/vc/engineControl",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "find_car",
+      "path": "/asc/v1/vc/findCar",
+      "params": {
+        "controlType": 1
+      },
+      "fields": {
+        "controlType": 1
+      }
+    },
+    {
+      "action": "fridge_door",
+      "path": "/asc/v1/vc/fridge/door",
+      "params": {
+        "controlType": 1
+      },
+      "fields": {
+        "controlType": 1
+      }
+    },
+    {
+      "action": "front_trunk_control",
+      "path": "/asc/v1/vc/frontTrunkControl",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "front_windshield",
+      "path": "/asc/v1/vc/frontWindshieldControl",
+      "params": {
+        "frontWindshieldHeat": "0"
+      },
+      "fields": {
+        "frontWindshieldHeat": "0"
+      }
+    },
+    {
+      "action": "frunk_control",
+      "path": "/asc/v1/vc/powered/frunk",
+      "params": {
+        "controlType": 1
+      },
+      "fields": {
+        "controlType": 1
+      }
+    },
+    {
+      "action": "glove_box_control",
+      "path": "/asc/v1/vc/gloveBoxControl",
+      "params": {
+        "password": "0"
+      },
+      "fields": {
+        "password": "0"
+      }
+    },
+    {
+      "action": "heating_control",
+      "path": "/asc/v1/vc/heatingControl",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "lion_ota",
+      "path": "/asc/v3/vc/lion/ota",
+      "params": {
+        "otaTaskId": "0",
+        "controlType": "0"
+      },
+      "fields": {
+        "otaTaskId": "0",
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "lock",
+      "path": "/asc/v1/vc/lockControl",
+      "params": {
+        "lockType": "0"
+      },
+      "fields": {
+        "lockType": "0"
+      }
+    },
+    {
+      "action": "low_beam_control",
+      "path": "/asc/v1/vc/low/beam",
+      "params": {
+        "controlType": 1
+      },
+      "fields": {
+        "controlType": 1
+      }
+    },
+    {
+      "action": "ota_upgrade",
+      "path": "/asc/v1/vc/upgrade",
+      "params": {
+        "otaTaskId": "0"
+      },
+      "fields": {
+        "otaTaskId": "0"
+      }
+    },
+    {
+      "action": "ota_upgrade_plan",
+      "path": "/asc/v1/vc/appointUpgrade",
+      "params": {
+        "otaTaskId": "0",
+        "planList": []
+      },
+      "fields": {
+        "otaTaskId": "0",
+        "planList": []
+      }
+    },
+    {
+      "action": "pet_mode",
+      "path": "/asc/v3/vc/pet/mode",
+      "params": {
+        "controlType": 1,
+        "temperature": "0"
+      },
+      "fields": {
+        "controlType": 1,
+        "temperature": "0"
+      }
+    },
+    {
+      "action": "quick_go_home",
+      "path": "/sacs/v1/vc/send/command",
+      "params": {},
+      "fields": {
+        "code": "quickGoHome",
+        "value": "0"
+      }
+    },
+    {
+      "action": "rear_window_defrosting",
+      "path": "/asc/v1/vc/rear/window/defrosting",
+      "params": {
+        "controlType": 1
+      },
+      "fields": {
+        "controlType": 1
+      }
+    },
+    {
+      "action": "receive_visitors",
+      "path": "/sacs/v1/vc/send/command",
+      "params": {},
+      "fields": {
+        "code": "receiveVisitors",
+        "value": "0"
+      }
+    },
+    {
+      "action": "refrigerator_control",
+      "path": "/asc/v3/vc/refrigerator",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "seat",
+      "path": "/asc/v1/vc/seatControl",
+      "params": {
+        "mSeatHeating": "1",
+        "times": 15
+      },
+      "fields": {
+        "mSeatHeating": "1",
+        "times": 15
+      }
+    },
+    {
+      "action": "sentinel_booking",
+      "path": "/asc/v1/vc/sentinel/book",
+      "params": {
+        "controlType": 1,
+        "executeTime": "0"
+      },
+      "fields": {
+        "controlType": 1,
+        "executeTime": "0"
+      }
+    },
+    {
+      "action": "sentinel_mode",
+      "path": "/asc/v1/vc/sentinel/mode",
+      "params": {
+        "controlType": 1
+      },
+      "fields": {
+        "controlType": 1
+      }
+    },
+    {
+      "action": "steering_wheel_control",
+      "path": "/asc/v1/vc/steeringWheelControl",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "sun_shade_control",
+      "path": "/asc/v1/vc/sunshade",
+      "params": {
+        "controlType": 1
+      },
+      "fields": {
+        "controlType": 1
+      }
+    },
+    {
+      "action": "sunroof",
+      "path": "/asc/v1/vc/skylightControl",
+      "params": {
+        "skylightType": "0",
+        "controlType": "0"
+      },
+      "fields": {
+        "skylightType": "0",
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "supply_power_supply",
+      "path": "/sacs/v1/vc/send/command",
+      "params": {},
+      "fields": {
+        "code": "powerSupply",
+        "value": "0"
+      }
+    },
+    {
+      "action": "tailgate",
+      "path": "/asc/v1/vc/tailgateControl",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "theft_remind",
+      "path": "/asc/v1/vc/theftAlarm/setSwitch",
+      "params": {
+        "theftAlarmSwitch": "0"
+      },
+      "fields": {
+        "theftAlarmSwitch": "0"
+      }
+    },
+    {
+      "action": "vehicle_inspection",
+      "path": "/asc/v3/vc/inspection",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "vehicle_location",
+      "path": "/asc/v1/vc/vehicleLocation",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "vehicle_standby",
+      "path": "/asc/v3/vc/easy/travel",
+      "params": {
+        "prepareCarSwitch": "0"
+      },
+      "fields": {
+        "prepareCarSwitch": "0",
+        "type": "3"
+      }
+    },
+    {
+      "action": "vehicle_standby_reservation",
+      "path": "/asc/v3/vc/easy/travel",
+      "params": {
+        "prepareCarSwitch": "0"
+      },
+      "fields": {
+        "prepareCarSwitch": "0",
+        "type": "1"
+      }
+    },
+    {
+      "action": "vehicle_start_control",
+      "path": "/asc/v1/vc/vehicleStartControl",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "vehicle_temp_start",
+      "path": "/asc/v3/vc/temp/start",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "vehicle_udp_awaken",
+      "path": "/asc/v1/vc/wakeup",
+      "params": {},
+      "fields": {}
+    },
+    {
+      "action": "voltage",
+      "path": "/asc/v3/vc/voltage",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "warm_power",
+      "path": "/sacs/v1/vc/send/command",
+      "params": {
+        "value": "1"
+      },
+      "fields": {
+        "value": "1",
+        "code": "keepWarm"
+      }
+    },
+    {
+      "action": "welcome_light_control",
+      "path": "/asc/v1/vc/welcomeLightControl",
+      "params": {
+        "controlType": "0",
+        "mode": "0"
+      },
+      "fields": {
+        "controlType": "0",
+        "mode": "0"
+      }
+    },
+    {
+      "action": "window",
+      "path": "/asc/v1/vc/windowControl",
+      "params": {},
+      "fields": {}
+    }
+  ],
+  "catalog_extra_cases": [
+    {
+      "action": "engine",
+      "path": "/asc/v1/vc/engineControl",
+      "params": {
+        "controlType": "1",
+        "times": 5
+      },
+      "fields": {
+        "controlType": "1",
+        "times": 5
+      }
+    },
+    {
+      "action": "engine",
+      "path": "/asc/v1/vc/engineControl",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "voltage",
+      "path": "/asc/v3/vc/voltage",
+      "params": {
+        "controlType": "0"
+      },
+      "fields": {
+        "controlType": "0"
+      }
+    },
+    {
+      "action": "voltage",
+      "path": "/asc/v3/vc/voltage",
+      "params": {
+        "controlType": "1"
+      },
+      "fields": {
+        "controlType": "1"
+      }
+    },
+    {
+      "action": "air",
+      "path": "/asc/v1/vc/airControl",
+      "params": {
+        "airControlType": "1",
+        "airType": "1",
+        "times": "15",
+        "temperature": "24"
+      },
+      "fields": {
+        "airControlType": "1",
+        "airType": "1",
+        "times": "15",
+        "temperature": "24"
+      }
+    },
+    {
+      "action": "air",
+      "path": "/asc/v1/vc/airControl",
+      "params": {
+        "airControlType": "0",
+        "airType": "1"
+      },
+      "fields": {
+        "airControlType": "0",
+        "airType": "1"
+      }
+    },
+    {
+      "action": "window",
+      "path": "/asc/v1/vc/windowControl",
+      "params": {
+        "controlType": "2"
+      },
+      "fields": {
+        "controlType": "2"
+      }
+    },
+    {
+      "action": "seat",
+      "path": "/asc/v1/vc/seatControl",
+      "params": {
+        "mSeatHeating": "2",
+        "pSeatAiry": "1",
+        "times": 15
+      },
+      "fields": {
+        "mSeatHeating": "2",
+        "pSeatAiry": "1",
+        "times": 15
+      }
+    }
+  ]
 }

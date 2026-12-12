@@ -11,7 +11,7 @@ from .stores import MemoryStore
 from . import dtsp
 from . import qq
 from . import stsp
-from .control_catalog import control_catalog, prepare_control
+from .control_catalog import control_catalog, prepare_control, validate_control_semantics
 from .errors import (AuthenticationError, BusinessError, CheryError, CommandTimeout,
                      CommandUncertain, ProtocolError, TransportError, UnsupportedFeature)
 
@@ -585,24 +585,7 @@ class CheryClient:
 
     @staticmethod
     def _validate_raw_control(action, params):
-        if action in ("engine", "window", "tailgate") and not (action == "window" and "controlType" not in params):
-            allowed = ("0", "1", "2") if action == "window" else ("0", "1")
-            if params.get("controlType") not in allowed:
-                raise ValueError("controlType must use the protocol string enum")
-        needs_time = ((action == "engine" and params.get("controlType") == "1") or
-                      (action == "air" and params.get("airControlType") == "1") or
-                      (action == "front_windshield" and params.get("frontWindshieldHeat") == "1"))
-        if needs_time:
-            t = params.get("times")
-            if action == "air":
-                if not isinstance(t, str) or not t.isascii() or not t.isdigit() or int(t) <= 0:
-                    raise ValueError("air times must be a positive integer string")
-            elif type(t) is not int or t <= 0:
-                raise ValueError("times must be a positive integer")
-        if action == "seat" and "times" in params:
-            CheryClient._minutes(params["times"])
-        if action == "sunroof" and not all(isinstance(params.get(k), str) for k in ("skylightType", "controlType")):
-            raise ValueError("sunroof requires skylightType and controlType strings")
+        return validate_control_semantics(action, params)
 
     @staticmethod
     def _minutes(minutes):

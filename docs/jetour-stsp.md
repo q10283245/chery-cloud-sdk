@@ -2,7 +2,7 @@
 
 v0.17.1 将默认账号登录切换为已验证成功的捷途 App 加密流程；所提供 Java 的签名和 STSP 车况/车控层继续使用。v0.17.0 的 Java 短信登录在本次账号测试中返回业务 400，因此保留为显式兼容模式，不作为默认路径。六端离线回归通过；本次 F26 实车结果见[验证记录](jetour-live-validation-20261211.md)。
 
-v0.17.2 源码新增 [捷途 NTSP 车况读取](jetour-ntsp.md)：车辆列表 `platform=0` 时，现有 `state/State` 自动使用 NTSP 通道，保留 NTSP 原始字段；`platform=2` 保持 STSP 流程。NTSP 权限、场景、车控和 STSP 命令回执会明确返回不支持，不再误发到 STSP 车辆接口。
+v0.17.2 源码新增[捷途 NTSP 车况读取](jetour-ntsp.md)：车辆列表 `platform=0` 时，现有 `state/State` 自动使用 NTSP 通道，保留 NTSP 原始字段；`platform=2` 保持 STSP 流程。v0.17.4源码另提供独立 NTSP 密码验证、固定三项控制，以及完整目录53动作的 `submitNTSPCommand`（含未实测动作）和原票据回执，见[NTSP接入](jetour-ntsp.md)。本页的 `submitControl/submitCommand/submitFeature` 仍只接受 STSP 车辆，现有STSP控制不会因缺实测记录而禁止；NTSP权限和场景尚缺完整实现。
 
 ## 使用流程
 

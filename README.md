@@ -1,8 +1,8 @@
 # Chery Cloud SDK / 奇瑞云端车辆 SDK
 
-面向奇瑞汽车、智云互联、奇瑞 QQ 和捷途 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.17.3**。
+面向奇瑞汽车、智云互联、奇瑞 QQ 和捷途 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.17.4**。
 
-本版同步捷途 App 账号登录修复，保留显式 Java 兼容模式，并合入社区的 STSP 车况接口选择和车控令牌恢复。捷途 platform=0 车辆自动分流到 NTSP 车况读取，见[NTSP 接入](docs/jetour-ntsp.md)。核心控制的已验证结果及限制见[捷途实车记录](docs/jetour-live-validation-20261211.md)，调用说明见[捷途接入](docs/jetour-stsp.md)。
+本版新增捷途 NTSP 正常车控密码验证、内存凭证、固定三项控制与完整目录调用：六端覆盖53个动作、47条路径，包含未实测功能。原STSP调用保持兼容。使用方式见[捷途NTSP接入](docs/jetour-ntsp.md)，验证范围与停机A08980、电源语义等已知问题见[v0.17.4说明](docs/release-v0.17.4.md)。
 
 众人拾柴火焰高。欢迎一起补协议、修问题、完善文档。如果这个项目对你有帮助，欢迎点个 **⭐ Star**，让更多有需要的人找到它。
 
@@ -27,6 +27,7 @@
 | 智云互联 | 独立登录态、设备验证、车况、控制和规范返回，见[智云接入](docs/zhiyun.md)、[智云返回规范](docs/zhiyun-responses.md) |
 | 奇瑞 QQ | 登录、车主车辆发现、显式 VIN、控制和预约充电，见[QQ 登录](docs/qq-login.md)、[车辆发现](docs/qq-vehicles.md)、[车控](docs/qq-controls.md)、[充电](docs/qq-charging.md) |
 | 捷途 | SDK 会话、绑定与分享车辆列表、车况与权限查询，见[捷途 STSP 接入](docs/jetour-stsp.md) |
+| 捷途 | STSP既有控制、NTSP车况/密码验证/完整目录53动作及回执，见[NTSP接入](docs/jetour-ntsp.md)、[STSP接入](docs/jetour-stsp.md) |
 | 行程与能耗 | DTSP 最近行程、记录设置、油耗字段和混动电量，见[行程与油耗](docs/trip-records.md)、[电量与续航](docs/vehicle-energy.md) |
 
 部分功能只有静态分析或离线测试，尚未完成对应车型实测。函数存在不代表车辆具备该硬件，权限未知也不等于没有权限。服务端接口和风控可能变化，欢迎提交脱敏问题和修复。

@@ -31,6 +31,28 @@ def prepare_control(action, params):
         raise ValueError('seat requires at least one seat field')
     return out
 
+def validate_control_semantics(action, params):
+    """Shared NTSP checks after schema preparation; does not infer capabilities."""
+    if action in ('engine', 'window', 'tailgate') and not (action == 'window' and 'controlType' not in params):
+        allowed = ('0', '1', '2') if action == 'window' else ('0', '1')
+        if params.get('controlType') not in allowed:
+            raise ValueError('controlType must use the protocol string enum')
+    needs_time = ((action == 'engine' and params.get('controlType') == '1') or
+                  (action == 'air' and params.get('airControlType') == '1') or
+                  (action == 'front_windshield' and params.get('frontWindshieldHeat') == '1'))
+    if needs_time:
+        value = params.get('times')
+        if action == 'air':
+            if not isinstance(value, str) or not value.isascii() or not value.isdigit() or int(value) <= 0:
+                raise ValueError('air times must be a positive integer string')
+        elif type(value) is not int or value <= 0:
+            raise ValueError('times must be a positive integer')
+    if action == 'seat' and 'times' in params:
+        if type(params['times']) is not int or params['times'] <= 0:
+            raise ValueError('minutes must be a positive integer; supported durations depend on vehicle')
+    if action == 'sunroof' and not all(isinstance(params.get(key), str) for key in ('skylightType', 'controlType')):
+        raise ValueError('sunroof requires skylightType and controlType strings')
+
 def _object(value, fields):
     if not isinstance(value, dict) or set(value) - set(fields):
         raise ValueError('Unknown control object field')

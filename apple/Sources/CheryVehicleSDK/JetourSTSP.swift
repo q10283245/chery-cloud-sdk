@@ -23,6 +23,12 @@ public actor JetourSTSPClient {
   private var active = false
   private var pcodeToken: String
   private var statePaths: [String: String] = [:]
+  private var ntspCredential = ""
+  private var ntspCredentialDeadline: TimeInterval? = nil
+  private var ntspCredentialGeneration: UInt64 = 0
+  private var sessionGeneration: UInt64 = 0
+  private var lastNTSPSequence: Int64 = 0
+  private var closed = false
 
   public init(sdkToken: String, deviceId: String,
               transport: any HTTPTransport = URLSessionTransport(), timeout: TimeInterval = 20,
@@ -46,7 +52,9 @@ public actor JetourSTSPClient {
   public func updateCredentials(sdkToken: String, deviceId: String) throws {
     try begin(); defer { active = false }
     guard Self.validCredential(sdkToken), Self.validCredential(deviceId) else { throw CheryError.invalidInput }
-    if token != sdkToken || device != deviceId { pcodeToken = "" }
+    if token != sdkToken || device != deviceId {
+      pcodeToken = ""; clearNTSPCredential(); sessionGeneration &+= 1
+    }
     token = sdkToken; device = deviceId; authenticated = .null; discovered = []; statePaths = [:]
   }
 
@@ -152,6 +160,7 @@ public actor JetourSTSPClient {
     return try await receipt(ticket)
   }
   private func receipt(_ ticket: CommandTicket) async throws -> CommandResult {
+    if ticket.action.hasPrefix("jetour-ntsp:") || ticket.platform == 0 { return try await ntspReceipt(ticket) }
     guard ticket.platform == 2, ticket.action.hasPrefix("jetour:"), Self.validCredential(ticket.seq), ticket.seq != "0" else { throw CheryError.invalidInput }
     try await requireSTSPVehicle(ticket.vin)
     let value = try await request(Self.resultPath, body: .object(["userId": authenticated["userId"],
@@ -196,7 +205,10 @@ public actor JetourSTSPClient {
       }
     }
   }
-  private func begin() throws { guard !active else { throw CheryError.busy }; active = true }
+  private func begin() throws {
+    guard !closed else { throw CheryError.authentication }
+    guard !active else { throw CheryError.busy }; active = true
+  }
   private static func validCredential(_ value: String, _ max: Int = 8192) -> Bool {
     !value.isEmpty && value.utf8.count <= max && !value.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 })
   }
@@ -249,38 +261,222 @@ public actor JetourSTSPClient {
     }
   }
   private func ntspState(vin: String) async throws -> JSON {
+    let result = try await ntspRequest("/asd/v1/rt/data", body: ["vin": .string(vin)])
+    guard result.object != nil, result["vin"] == .string(vin) else { throw CheryError.protocolError }
+    return result
+  }
+
+  /// Imports a normally verified NTSP token into memory. Zero TTL permits one submission.
+  public func setNTSPControlCredential(_ value: String, expiresInMs: Int = 0) throws {
+    try begin(); defer { active = false }
+    guard (value.isEmpty || Self.validNTSPCredential(value)), (0...604_800_000).contains(expiresInMs) else { throw CheryError.invalidInput }
+    storeNTSPCredential(value, expiresInMs: expiresInMs)
+  }
+
+  /// Retires in-memory credentials. A closed client cannot issue further requests.
+  public func close() {
+    closed = true; sessionGeneration &+= 1; clearNTSPCredential()
+    authenticated = .null; discovered = []; statePaths = [:]; pcodeToken = ""
+  }
+
+  /// Performs only the normal public-key/PIN exchange; never exports the resulting token.
+  public func verifyNTSPControlPassword(vin: String, password: String) async throws -> JSON {
+    try begin(); defer { active = false }
+    clearNTSPCredential()
+    guard !password.isEmpty, password.utf8.count <= 64,
+          password.unicodeScalars.allSatisfy({ (33...126).contains($0.value) }) else { throw CheryError.invalidInput }
+    try await requireNTSPVehicle(vin)
+    let generation = sessionGeneration
+    let publicData = try await ntspRequest("/asd/v1/password/getPublicKey", body: ["channelCode": .string("jetour")])
+    guard case .string(let encoded) = publicData["publicKey"] else { throw CheryError.protocolError }
+    let key = try Self.ntspPublicKey(encoded)
+    guard let encrypted = SecKeyCreateEncryptedData(key, .rsaEncryptionPKCS1, Data(password.utf8) as CFData, nil) as Data? else { throw CheryError.protocolError }
+    let result = try await ntspRequest("/asd/v1/password/valid", body: ["tid": authenticated["userId"],
+      "channelCode": .string("jetour"), "password": .string(encrypted.base64EncodedString()), "type": .number(0)])
+    guard !closed, sessionGeneration == generation else { throw CheryError.authentication }
+    guard case .string(let credential) = result["jtwToken"], Self.validNTSPCredential(credential) else { throw CheryError.protocolError }
+    let ttl = Self.ntspCacheTTL(result["expiresIn"])
+    storeNTSPCredential(credential, expiresInMs: ttl)
+    return .object(["cache_expires_in_ms": .number(Double(ttl)), "reusable": .bool(ttl > 0)])
+  }
+
+  /// The original three fixed-body controls remain available with the same signature.
+  public func submitNTSPControl(vin: String, action: String,
+                               beforeSubmit: (@Sendable (CommandTicket) async throws -> Void)? = nil) async throws -> CommandTicket {
+    try Self.checkVIN(vin)
+    guard Self.ntspActions.contains(action) else { throw CheryError.unsupported }
+    let path = action == "find_car" ? "/asc/v1/vc/findCar" : "/asc/v1/vc/lockControl"
+    let params: [String:JSON] = action == "find_car" ? ["controlType":.number(1)] : ["lockType":.string(action == "lock" ? "0" : "1")]
+    return try await submitNTSP(vin:vin,action:action,path:path,params:params,beforeSubmit:beforeSubmit)
+  }
+
+  /// Submits one known catalog action after the existing NTSP parameter validation.
+  /// Catalog availability does not imply vehicle hardware, account permission or live verification.
+  public func submitNTSPCommand(vin: String, action: String, params: [String:JSON] = [:],
+                               beforeSubmit: (@Sendable (CommandTicket) async throws -> Void)? = nil) async throws -> CommandTicket {
+    try Self.checkVIN(vin)
+    let prepared = try ControlCatalog.validatedParameters(action:action,parameters:params,platform:"0")
+    guard let definition = ControlCatalog.definitions[action] else { throw CheryError.unsupported }
+    return try await submitNTSP(vin:vin,action:action,path:definition.path,params:prepared,beforeSubmit:beforeSubmit)
+  }
+
+  private func submitNTSP(vin: String, action: String, path: String, params: [String:JSON],
+                          beforeSubmit: (@Sendable (CommandTicket) async throws -> Void)?) async throws -> CommandTicket {
+    try begin(); defer { active = false }
+    try await requireNTSPVehicle(vin)
+    let credential = try currentNTSPCredential()
+    let credentialGeneration = ntspCredentialGeneration, generation = sessionGeneration
+    let account = authenticated["userId"]
+    lastNTSPSequence = max(Int64(Date().timeIntervalSince1970 * 1000), lastNTSPSequence + 1)
+    let pending = CommandTicket(vin: vin, seq: vin + "-" + String(lastNTSPSequence), action: "jetour-ntsp:" + action, accepted: false, platform: 0)
+    var body = params
+    body["vin"] = .string(vin); body["seq"] = .string(pending.seq); body["clientType"] = .number(1)
+    // Preflight configuration and signing before calling host code or consuming a one-use token.
+    let prepared = try prepareNTSPRequest(path, body: body, credential: credential)
+    if let beforeSubmit { try await beforeSubmit(pending) }
+    guard !closed, sessionGeneration == generation, authenticated["userId"] == account,
+          ntspCredentialGeneration == credentialGeneration, try currentNTSPCredential() == credential else { throw CheryError.authentication }
+    try Task.checkCancellation()
+    if ntspCredentialDeadline == nil { clearNTSPCredential() }
+    do {
+      _ = try await sendNTSPRequest(prepared, acceptedCodes: ["000000", "A00079"], requireHTTP200: true)
+      return CommandTicket(vin: vin, seq: pending.seq, action: pending.action, platform: 0)
+    } catch let error as JetourNTSPError { throw error }
+      catch CheryError.authentication { throw CheryError.authentication }
+      catch { throw CheryError.uncertain(pending) }
+  }
+
+  private static let ntspActions: Set<String> = ["find_car", "lock", "unlock"]
+  private static let ntspControlPaths = Set(ControlCatalog.definitions.values.map { $0.path })
+  private static let ntspReceiptActions = ntspActions.union(ControlCatalog.definitions.keys)
+  private func requireNTSPVehicle(_ vin: String) async throws {
+    guard try Self.isNTSP(await requireVehicle(vin)) else { throw CheryError.unsupported }
+  }
+  private static func validNTSPCredential(_ value: String) -> Bool {
+    !value.isEmpty && value.utf8.count <= 4096 && value.unicodeScalars.allSatisfy { (33...126).contains($0.value) }
+  }
+  private func clearNTSPCredential() {
+    ntspCredential = ""; ntspCredentialDeadline = nil; ntspCredentialGeneration &+= 1
+  }
+  private func storeNTSPCredential(_ value: String, expiresInMs: Int) {
+    clearNTSPCredential(); ntspCredential = value
+    if !value.isEmpty, expiresInMs > 0 { ntspCredentialDeadline = ProcessInfo.processInfo.systemUptime + Double(expiresInMs) / 1000 }
+  }
+  private func currentNTSPCredential() throws -> String {
+    if let deadline = ntspCredentialDeadline, ProcessInfo.processInfo.systemUptime >= deadline { clearNTSPCredential() }
+    guard !ntspCredential.isEmpty else { throw CheryError.authentication }
+    return ntspCredential
+  }
+  static func ntspCacheTTL(_ value: JSON) -> Int {
+    let parsed: Int?
+    switch value {
+    case .number(let n) where n.isFinite && n > 0 && n <= 604_800_000 && n.rounded() == n: parsed = Int(n)
+    case .string(let text) where !text.isEmpty && text.utf8.allSatisfy({ (48...57).contains($0) }): parsed = Int(text)
+    default: parsed = nil
+    }
+    guard let ttl = parsed, (1...604_800_000).contains(ttl) else { return 0 }; return ttl
+  }
+
+  // Validate the X509 SubjectPublicKeyInfo wrapper instead of accepting bare PKCS1 keys.
+  static func ntspPublicKey(_ encoded: String) throws -> SecKey {
+    guard encoded.utf8.count <= 8192, let der = STSP.base64(encoded) else { throw CheryError.protocolError }
+    let bytes = [UInt8](der); var offset = 0
+    func take(_ tag: UInt8, _ limit: Int) throws -> Range<Int> {
+      guard offset + 2 <= limit, bytes[offset] == tag else { throw CheryError.protocolError }; offset += 1
+      var length = Int(bytes[offset]); offset += 1
+      if length >= 128 {
+        let count = length & 127
+        guard (1...2).contains(count), offset + count <= limit, bytes[offset] != 0 else { throw CheryError.protocolError }
+        length = 0
+        for _ in 0..<count { length = (length << 8) | Int(bytes[offset]); offset += 1 }
+        guard length >= 128 else { throw CheryError.protocolError }
+      }
+      guard length <= limit - offset else { throw CheryError.protocolError }
+      return offset..<offset+length
+    }
+    let outer = try take(0x30, bytes.count)
+    guard outer.upperBound == bytes.count else { throw CheryError.protocolError }
+    let algorithm = try take(0x30, outer.upperBound)
+    guard Array(bytes[algorithm]) == [0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00] else { throw CheryError.protocolError }
+    offset = algorithm.upperBound
+    let bits = try take(0x03, outer.upperBound)
+    guard bits.upperBound == outer.upperBound, bits.count > 1, bytes[bits.lowerBound] == 0,
+          let key = SecKeyCreateWithData(Data(bytes[(bits.lowerBound+1)..<bits.upperBound]) as CFData,
+            [kSecAttrKeyType:kSecAttrKeyTypeRSA,kSecAttrKeyClass:kSecAttrKeyClassPublic] as CFDictionary,nil),
+          let attrs = SecKeyCopyAttributes(key) as? [CFString:Any], let size = attrs[kSecAttrKeySizeInBits] as? Int,
+          (2048...4096).contains(size) else { throw CheryError.protocolError }
+    return key
+  }
+
+  private typealias NTSPWire = (url: URL, headers: [String:String], body: String)
+  private func prepareNTSPRequest(_ path: String, body: [String:JSON], credential: String? = nil) throws -> NTSPWire {
+    guard Self.ntspControlPaths.contains(path) || ["/asd/v1/rt/data", "/asd/v1/password/getPublicKey", "/asd/v1/password/valid", "/asd/v1/vehicle/control/result"].contains(path),
+          credential == nil || Self.ntspControlPaths.contains(path) else { throw CheryError.unsupported }
     let profile = configuration["jetour_ntsp"]
     guard profile.object != nil, case .string(let base) = profile["base_url"],
           let url = URLComponents(string: base), url.scheme == "https", !(url.host ?? "").isEmpty,
           url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
           url.path.isEmpty || url.path == "/", profile["brand"] == .string("jetour"),
           case .string(let secret) = profile["app_secret"], Self.validCredential(secret),
-          let endpoint = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/asd/v1/rt/data")
+          let endpoint = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path)
     else { throw CheryError.invalidInput }
-    let body: [String: JSON] = ["vin": .string(vin)]
     let stamp = String(Int64(Date().timeIntervalSince1970 * 1000))
     let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    let headers = ["Content-Type":"application/json", "userId":authenticated["userId"].text,
+    var headers = ["Content-Type":"application/json", "userId":authenticated["userId"].text,
       "Authorization":token, "x-App-Id":"jetour", "x-App-Sys":"Android", "x-App-Sys-Version":"33",
       "x-Mobile-Model":"CheryVehicleSDK", "timestamp":stamp, "nonce":nonce,
       "sign":try ProtocolCrypto.sign(body, secret:secret, nonce:nonce, timestamp:stamp, brand:"jetour")]
-    let response = try await transport.request(method:"POST", url:endpoint, headers:headers,
-      body:JSON.object(body).compact(), timeout:timeout)
-    if response.status == 401 { authenticated = .null; discovered = []; throw CheryError.authentication }
-    guard (200...299).contains(response.status) else { throw CheryError.http(response.status) }
+    if let credential { headers["x-Rc-Pwd"] = credential }
+    return (endpoint, headers, try JSON.object(body).compact())
+  }
+  private func ntspRequest(_ path: String, body: [String:JSON]) async throws -> JSON {
+    try await sendNTSPRequest(prepareNTSPRequest(path, body: body))
+  }
+  private func sendNTSPRequest(_ wire: NTSPWire, acceptedCodes: Set<String> = ["000000"], requireHTTP200: Bool = false) async throws -> JSON {
+    let response = try await transport.request(method:"POST", url:wire.url, headers:wire.headers, body:wire.body, timeout:timeout)
+    if response.status == 401 { authenticated = .null; discovered = []; clearNTSPCredential(); sessionGeneration &+= 1; throw CheryError.authentication }
+    guard (200...299).contains(response.status), !requireHTTP200 || response.status == 200 else { throw CheryError.http(response.status) }
     guard response.body.utf8.count <= 1_048_576, let envelope = try? JSON.parse(response.body), envelope.object != nil else { throw CheryError.protocolError }
-    guard envelope["code"].text == "000000" else {
+    guard case .string(let code) = envelope["code"], !code.isEmpty else { throw CheryError.protocolError }
+    guard acceptedCodes.contains(code) else {
       let message = ["message","msg","description"].compactMap { field -> String? in
         guard case .string(let text) = envelope[field], !text.isEmpty else { return nil }; return text
       }.first ?? ""
-      throw JetourNTSPError(code:envelope["code"].text, serverMessage:message)
+      throw JetourNTSPError(code:code, serverMessage:message)
     }
-    let result: JSON
+    // A control ACK is established by its envelope code, independently of attached body data.
+    if requireHTTP200 { return .null }
+    if envelope["body"] == .null || envelope["body"] == .string("") { return .null }
     if case .string(let text) = envelope["body"] {
-      guard let parsed = try? JSON.parse(text) else { throw CheryError.protocolError }; result = parsed
-    } else { result = envelope["body"] }
-    guard result.object != nil, result["vin"] == .string(vin) else { throw CheryError.protocolError }
-    return result
+      guard let result = try? JSON.parse(text), result.object != nil else { throw CheryError.protocolError }; return result
+    }
+    guard envelope["body"].object != nil else { throw CheryError.protocolError }
+    return envelope["body"]
+  }
+
+  private func ntspReceipt(_ ticket: CommandTicket) async throws -> CommandResult {
+    try Self.checkVIN(ticket.vin)
+    let prefix = ticket.vin + "-", suffix = ticket.seq.dropFirst(prefix.count)
+    guard ticket.platform == 0, Self.ntspReceiptActions.contains(String(ticket.action.dropFirst("jetour-ntsp:".count))),
+          ticket.action.hasPrefix("jetour-ntsp:"), ticket.seq.utf8.count <= 64, ticket.seq.hasPrefix(prefix),
+          !suffix.isEmpty, suffix.utf8.allSatisfy({ (48...57).contains($0) }) else { throw CheryError.invalidInput }
+    try await requireNTSPVehicle(ticket.vin)
+    return try Self.ntspResult(await ntspRequest("/asd/v1/vehicle/control/result", body: ["vin":.string(ticket.vin),"seq":.string(ticket.seq)]), ticket:ticket)
+  }
+  static func ntspResult(_ body: JSON, ticket: CommandTicket) throws -> CommandResult {
+    if body == .null { return CommandResult("pending") }
+    guard body.object != nil else { throw CheryError.protocolError }
+    if body["content"] == .null { return CommandResult("pending") }
+    let content = body["content"]
+    guard content.object != nil else { throw CheryError.protocolError }
+    if let vin = content.object?["vin"], vin != .string(ticket.vin) { throw CheryError.protocolError }
+    let data = content["data"]
+    if data != .null, data.object == nil { throw CheryError.protocolError }
+    if let seq = data.object?["seq"], seq != .string(ticket.seq) { throw CheryError.protocolError }
+    if content["serviceType"].text == "5A02" || data == .null || data["seq"] == .null { return CommandResult("pending") }
+    let result = data["result"].text
+    let status = ["1","3","4","6"].contains(result) ? "failed" : result == "5" || (result == "2" && data["hasAsy"].text == "1") ? "intermediate" : result == "2" ? "success" : "pending"
+    return CommandResult(status, result, reasons:data["reason"].array ?? [], resultTime:data["resultTime"].text)
   }
 
   static func mergeVehicles(_ raw: JSON) throws -> [JSON] {
@@ -354,7 +550,7 @@ public actor JetourSTSPClient {
     if path == Self.controlPath && !pcodeToken.isEmpty { headers["pcode_token"] = pcodeToken }
     let response = try await transport.request(method: "POST",url: URL(string: configuration["base_url"].text + path)!,
       headers: headers, body: try wire.compact(),timeout:timeout)
-    if response.status == 401 { authenticated = .null; discovered = []; throw CheryError.authentication }
+    if response.status == 401 { authenticated = .null; discovered = []; clearNTSPCredential(); sessionGeneration &+= 1; throw CheryError.authentication }
     guard (200...299).contains(response.status) else { throw CheryError.http(response.status) }
     guard response.body.utf8.count <= 2_000_000 else { throw CheryError.protocolError }
     let envelope = try JSON.parse(response.body)

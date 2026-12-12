@@ -153,7 +153,7 @@ func (c *Client) save() error { return c.store.Save(cleanSession(c.session)) }
 func (c *Client) request(ctx context.Context, method, address string, headers map[string]string, body []byte) (map[string]any, error) {
 	return c.requestLimit(ctx, method, address, headers, body, 8*1024*1024)
 }
-func (c *Client) requestLimit(ctx context.Context, method, address string, headers map[string]string, body []byte, limit int64) (map[string]any, error) {
+func (c *Client) requestLimit(ctx context.Context, method, address string, headers map[string]string, body []byte, limit int64, requiredStatus ...int) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	r, e := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
@@ -171,7 +171,7 @@ func (c *Client) requestLimit(ctx context.Context, method, address string, heade
 		return nil, fmt.Errorf("network request failed")
 	}
 	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	if res.StatusCode < 200 || res.StatusCode >= 300 || (len(requiredStatus) > 0 && res.StatusCode != requiredStatus[0]) {
 		return nil, &HTTPError{res.StatusCode}
 	}
 	data, e := io.ReadAll(io.LimitReader(res.Body, limit+1))

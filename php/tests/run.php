@@ -141,3 +141,6 @@ echo "Channel-separated feature checks passed\n";
 require __DIR__.'/jetour_stsp.php';
 
 require __DIR__.'/jetour_account.php';
+
+require_once __DIR__.'/jetour_ntsp_controls.php';
+require_once __DIR__.'/jetour_ntsp_catalog.php';

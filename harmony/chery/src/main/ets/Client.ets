@@ -8,6 +8,7 @@ import { systemDateTime } from '@kit.BasicServicesKit';
 import { Config, Session, JsonObject, CheryError, CommandTicket, CommandResult, ProtocolCrypto, HTTPTransport, NativeHTTPTransport, str, object } from './Protocol';
 import { Routes } from './Routes';
 import { ControlCatalog } from './ControlCatalog';
+import { NTSPControlValidation } from './NTSPControlValidation';
 import { ControlAPI } from './Controls';
 
 export class CheryClient {
@@ -363,11 +364,7 @@ export class CheryClient {
   controls(): ControlAPI { return new ControlAPI(this); }
   async submitUnverified(action: string, params: JsonObject, vin?: string, allowUnverified: boolean = false): Promise<CommandTicket> { this.begin(); try { if (!allowUnverified || !Routes.controls[action]) { throw new CheryError('unsupported'); } let copy = ControlCatalog.prepare(action, params); CheryClient.validateControl(action, copy); return await this.submit(action, Routes.controls[action], copy, vin); } finally { this.active = false; } }
   static validateControl(action: string, p: JsonObject): void {
-    if (['vin', 'seq', 'clientType'].some((k: string) => p[k] !== undefined)) { throw new CheryError('invalidInput'); }
-    if (['engine', 'window', 'tailgate'].includes(action) && !(action === 'window' && p['controlType'] === undefined) && (typeof p['controlType'] !== 'string' || !(action === 'window' ? ['0', '1', '2'] : ['0', '1']).includes(str(p['controlType'])))) { throw new CheryError('invalidInput'); }
-    let timed = (action === 'engine' && p['controlType'] === '1') || (action === 'air' && p['airControlType'] === '1') || (action === 'front_windshield' && p['frontWindshieldHeat'] === '1') || (action === 'seat' && p['times'] !== undefined);
-    if (timed) { let t = p['times']; if (action === 'air' ? typeof t !== 'string' || !/^[0-9]+$/.test(str(t)) || Number(t) <= 0 : typeof t !== 'number' || !Number.isInteger(t as number) || (t as number) <= 0) { throw new CheryError('invalidInput'); } }
-    if (action === 'sunroof' && (typeof p['skylightType'] !== 'string' || typeof p['controlType'] !== 'string')) { throw new CheryError('invalidInput'); }
+    NTSPControlValidation.validate(action, p);
   }
   private async receipt(ticket: CommandTicket, timeout: number = this.timeout): Promise<CommandResult> {
     if (!ticket.seq.trim()) { throw new CheryError('invalidInput'); }

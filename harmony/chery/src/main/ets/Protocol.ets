@@ -50,6 +50,7 @@ export class CheryError extends Error {
 }
 export class CommandResult {
   status: string; result: string; reasons: Object[]; message: string;
+  result_code?: string; result_time?: string;
   constructor(status: string, result: string = '', reasons: Object[] = [], message: string = '') { this.message = message; this.status = status; this.result = result; this.reasons = reasons; }
   static parse(body: Object | null, ticket: CommandTicket): CommandResult {
     if (!body || typeof body !== 'object' || Array.isArray(body)) { return new CommandResult('pending'); }

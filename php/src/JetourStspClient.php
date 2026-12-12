@@ -20,6 +20,11 @@ final class JetourStspClient {
     private bool $busy=false;
     private ?string $pcodeToken=null;
     private array $statePaths=[];
+    private string $ntspCredential='';
+    private ?float $ntspCredentialDeadline=null;
+    private int $ntspCredentialRevision=0;
+    private int $ntspLastSequence=0;
+    private bool $ntspBeforeSubmit=false;
     public function __construct(private string $sdkToken,private string $deviceId,?Transport $transport=null,private float $timeout=20,?array $config=null,?string $pcodeToken=null) {
         self::credential($sdkToken,8192);self::credential($deviceId,128);
         if(!is_finite($timeout)||$timeout<=0){throw new SdkException('Invalid Jetour timeout');}
@@ -42,7 +47,8 @@ final class JetourStspClient {
     private function operation(callable $operation):mixed {if($this->busy){throw new SdkException('Jetour operation already in progress');}$this->busy=true;try{return $operation();}finally{$this->busy=false;}}
     public function updateCredentials(string $sdkToken,string $deviceId):void {
         self::credential($sdkToken,8192);self::credential($deviceId,128);
-        $this->operation(function()use($sdkToken,$deviceId):void{if($this->sdkToken!==$sdkToken||$this->deviceId!==$deviceId){$this->key=null;$this->userId='';$this->sdkToken=$sdkToken;$this->deviceId=$deviceId;$this->statePaths=[];$this->pcodeToken=null;}});
+        $change=function()use($sdkToken,$deviceId):void{if($this->sdkToken!==$sdkToken||$this->deviceId!==$deviceId){$this->key=null;$this->userId='';$this->sdkToken=$sdkToken;$this->deviceId=$deviceId;$this->statePaths=[];$this->pcodeToken=null;$this->clearNtspCredential();}};
+        if($this->ntspBeforeSubmit){$change();}else{$this->operation($change);}
     }
     /** Returns only the SDK-auth user ID; AES material remains private. */
     public function authenticate():string {return $this->operation(function():string{$this->ensureAuth();return $this->userId;});}
@@ -68,7 +74,7 @@ final class JetourStspClient {
         if($path===self::CONTROL&&$this->pcodeToken!==null){$headers['pcode_token']=$this->pcodeToken;}
         $response=$this->http->request('POST',rtrim($this->config['base_url'],'/').$path,
             $headers,$wire,$timeout===null?$this->timeout:min($this->timeout,$timeout));
-        if(!is_int($response['status']??null)||$response['status']<200||$response['status']>=300){throw new HttpException(is_int($response['status']??null)?$response['status']:0);}
+        if(!is_int($response['status']??null)||$response['status']<200||$response['status']>=300){if(($response['status']??null)===401){$this->invalidateNtspAuth();}throw new HttpException(is_int($response['status']??null)?$response['status']:0);}
         $raw=$response['body']??null;if(!is_string($raw)||strlen($raw)>8*1024*1024){throw new ProtocolException('Invalid Jetour response');}
         try{$env=json_decode($raw,true,512,JSON_THROW_ON_ERROR);}catch(\JsonException){throw new ProtocolException('Jetour response is not JSON');}
         if(!is_array($env)||!str_starts_with(ltrim($raw),'{')){throw new ProtocolException('Jetour response object required');}
@@ -116,35 +122,133 @@ final class JetourStspClient {
     }
     private function bound(string $vin):void {if(self::platform($this->boundVehicle($vin))!==2){throw new SdkException('Jetour NTSP operation is not supported');}}
     private function ntspState(string $vin):array {
+        $value=self::ntspObject($this->ntspRequest('/asd/v1/rt/data',['vin'=>$vin]));
+        if(($value->vin??null)!==$vin){throw new ProtocolException('Jetour NTSP state VIN mismatch');}
+        return json_decode(Crypto::json($value),true,512,JSON_THROW_ON_ERROR);
+    }
+    private static function ntspPrintable(string $value,int $max):bool {return strlen($value)<=$max&&preg_match('/^[\x21-\x7e]+$/D',$value)===1;}
+    private function clearNtspCredential():void {$this->ntspCredential='';$this->ntspCredentialDeadline=null;$this->ntspCredentialRevision++;}
+    private function invalidateNtspAuth():void {$this->key=null;$this->userId='';$this->clearNtspCredential();}
+    private function cacheNtspCredential(string $value,int $ttl):void {$this->clearNtspCredential();$this->ntspCredential=$value;if($value!==''&&$ttl>0){$this->ntspCredentialDeadline=hrtime(true)/1e6+$ttl;}}
+    private function usableNtspCredential():bool {return $this->ntspCredential!==''&&($this->ntspCredentialDeadline===null||hrtime(true)/1e6<$this->ntspCredentialDeadline);}
+    /** Imports only an opaque password-validation token; zero lifetime permits one attempt. */
+    public function setNtspControlCredential(string $value,mixed $expiresInMs=0):void {
+        if(!is_int($expiresInMs)||$expiresInMs<0||$expiresInMs>604800000||($value!==''&&!self::ntspPrintable($value,4096))){throw new SdkException('Invalid Jetour NTSP credential');}
+        $change=fn()=>$this->cacheNtspCredential($value,$expiresInMs);
+        if($this->ntspBeforeSubmit){$change();}else{$this->operation($change);}
+    }
+    private function boundNtsp(string $vin):void {if(self::platform($this->boundVehicle($vin))!==0){throw new SdkException('Jetour NTSP vehicle required');}}
+    private static function ntspControlPath(string $path):bool {foreach(ControlCatalog::definitions() as $definition){if($definition['path']===$path){return true;}}return false;}
+    private static function ntspTicketAction(string $action):bool {return $action==='unlock'||isset(ControlCatalog::definitions()[$action]);}
+    /** Shared NTSP signing and bounded transport; credentials belong only on controls. */
+    private function ntspRequest(string $path,array $body,bool $control=false,?callable $beforeSend=null,?float $timeout=null):mixed {
+        $isControl=self::ntspControlPath($path);
+        if($control!==$isControl||(!$isControl&&!in_array($path,['/asd/v1/rt/data','/asd/v1/password/getPublicKey','/asd/v1/password/valid','/asd/v1/vehicle/control/result'],true))){throw new SdkException('Unsupported Jetour NTSP route');}
         $profile=$this->config['jetour_ntsp']??null;
         if(!is_array($profile)||($profile['brand']??null)!=='jetour'||!is_string($profile['base_url']??null)||!is_string($profile['app_secret']??null)){throw new SdkException('Invalid Jetour NTSP profile');}
         $url=parse_url($profile['base_url']);
         if($url===false||($url['scheme']??null)!=='https'||empty($url['host'])||isset($url['user'])||isset($url['pass'])||isset($url['query'])||isset($url['fragment'])||!in_array($url['path']??'',['','/'],true)){throw new SdkException('HTTPS Jetour NTSP base required');}
         self::credential($profile['app_secret'],4096);
-        $path='/asd/v1/rt/data';$body=['vin'=>$vin];$nonce=bin2hex(random_bytes(16));$timestamp=(string)(int)floor(microtime(true)*1000);
-        $response=$this->http->request('POST',rtrim($profile['base_url'],'/').$path,[
-            'Content-Type'=>'application/json; charset=utf-8','userId'=>$this->userId,'Authorization'=>$this->sdkToken,
+        $nonce=bin2hex(random_bytes(16));$timestamp=(string)(int)floor(microtime(true)*1000);
+        $headers=['Content-Type'=>'application/json; charset=utf-8','userId'=>$this->userId,'Authorization'=>$this->sdkToken,
             'x-App-Id'=>'jetour','x-App-Sys'=>'Android','x-App-Sys-Version'=>'33','x-Mobile-Model'=>'CheryVehicleSDK',
-            'nonce'=>$nonce,'timestamp'=>$timestamp,'sign'=>Crypto::sign($body,$profile['app_secret'],$nonce,$timestamp,'jetour'),
-        ],Crypto::json($body),$this->timeout);
+            'nonce'=>$nonce,'timestamp'=>$timestamp,'sign'=>Crypto::sign($body,$profile['app_secret'],$nonce,$timestamp,'jetour')];
+        if($control){$headers['x-Rc-Pwd']=$this->ntspCredential;}
+        $wire=Crypto::json($body);if($beforeSend!==null){$beforeSend();}
+        $response=$this->http->request('POST',rtrim($profile['base_url'],'/').$path,$headers,$wire,$timeout===null?$this->timeout:min($this->timeout,$timeout));
         $status=$response['status']??null;
-        if(!is_int($status)||$status<200||$status>=300){if($status===401){$this->key=null;$this->userId='';}throw new HttpException(is_int($status)?$status:0);}
+        if($status!==200){if($status===401){$this->invalidateNtspAuth();}throw new HttpException(is_int($status)?$status:0);}
         $raw=$response['body']??null;
         if(!is_string($raw)||strlen($raw)>1024*1024){throw new ProtocolException('Invalid Jetour NTSP response');}
         try{$envelope=json_decode($raw,false,512,JSON_THROW_ON_ERROR);}catch(\JsonException){throw new ProtocolException('Jetour NTSP response is not JSON');}
         if(!$envelope instanceof \stdClass){throw new ProtocolException('Jetour NTSP response object required');}
-        if(($envelope->code??null)!=='000000'){
+        $code=$envelope->code??null;
+        if((!is_string($code)&&!is_int($code))||(string)$code===''){throw new ProtocolException('Invalid Jetour NTSP response business code');}
+        if($code!=='000000'&&!($control&&$code==='A00079')){
             $message='';foreach(['message','msg','description'] as $field){$candidate=$envelope->$field??null;if(is_string($candidate)&&$candidate!==''){$message=$candidate;break;}}
-            throw new BusinessException((string)($envelope->code??'missing'),$path,$message);
+            throw new BusinessException(is_string($code)||is_int($code)?(string)$code:'missing',$path,$message);
         }
-        $value=$envelope->body??null;
+        return $envelope->body??null;
+    }
+    private static function ntspObject(mixed $value,bool $allowEmpty=false):?\stdClass {
+        if($allowEmpty&&($value===null||$value==='')){return null;}
         if(is_string($value)){
             if(strlen($value)>1024*1024){throw new ProtocolException('Jetour NTSP body too large');}
             try{$value=json_decode($value,false,512,JSON_THROW_ON_ERROR);}catch(\JsonException){throw new ProtocolException('Invalid Jetour NTSP body JSON');}
-        }elseif($value instanceof \stdClass&&strlen(Crypto::json($value))>1024*1024){throw new ProtocolException('Jetour NTSP body too large');}
-        if(!$value instanceof \stdClass){throw new ProtocolException('Jetour NTSP body object required');}
-        if(($value->vin??null)!==$vin){throw new ProtocolException('Jetour NTSP state VIN mismatch');}
-        return json_decode(Crypto::json($value),true,512,JSON_THROW_ON_ERROR);
+        }
+        if(!$value instanceof \stdClass||strlen(Crypto::json($value))>1024*1024){throw new ProtocolException('Jetour NTSP body object required');}
+        return $value;
+    }
+    private static function ntspTtl(mixed $value):int {
+        if(is_float($value)){return is_finite($value)&&$value>0&&$value<=604800000&&floor($value)===$value?(int)$value:0;}
+        if(!(is_int($value)||(is_string($value)&&preg_match('/^[0-9]+$/D',$value)))){return 0;}
+        if($value<=0||$value>604800000){return 0;}return (int)$value;
+    }
+    /** Normal PIN verification; returns cache metadata without the token. */
+    public function verifyNtspControlPassword(string $vin,string $password):array {
+        if(!self::ntspPrintable($password,64)){throw new SdkException('Invalid Jetour NTSP control password');}
+        return $this->operation(function()use($vin,$password):array{
+            $this->clearNtspCredential();
+            $this->boundNtsp($vin);
+            $body=self::ntspObject($this->ntspRequest('/asd/v1/password/getPublicKey',['channelCode'=>'jetour']));
+            $encoded=$body->publicKey??null;
+            if(!is_string($encoded)||strlen($encoded)>8192){throw new ProtocolException('Invalid Jetour NTSP public key');}
+            $der=base64_decode($encoded,true);
+            if($der===false||base64_encode($der)!==$encoded){throw new ProtocolException('Invalid Jetour NTSP public key');}
+            $key=@openssl_pkey_get_public("-----BEGIN PUBLIC KEY-----\n".chunk_split($encoded,64,"\n")."-----END PUBLIC KEY-----\n");
+            $details=$key===false?false:openssl_pkey_get_details($key);
+            if($details===false||$details['type']!==OPENSSL_KEYTYPE_RSA||$details['bits']<2048||$details['bits']>4096||preg_replace('/-----[^-]+-----|\s/','',$details['key'])!==$encoded){throw new ProtocolException('Invalid Jetour NTSP public key');}
+            if(!openssl_public_encrypt($password,$cipher,$key,OPENSSL_PKCS1_PADDING)){throw new ProtocolException('Jetour NTSP password encryption failed');}
+            $body=self::ntspObject($this->ntspRequest('/asd/v1/password/valid',['tid'=>$this->userId,'channelCode'=>'jetour','password'=>base64_encode($cipher),'type'=>0]));
+            $token=$body->jtwToken??null;if(!is_string($token)||!self::ntspPrintable($token,4096)){throw new ProtocolException('Invalid Jetour NTSP validation credential');}
+            $ttl=self::ntspTtl($body->expiresIn??null);$this->cacheNtspCredential($token,$ttl);
+            return ['cache_expires_in_ms'=>$ttl,'reusable'=>$ttl>0];
+        });
+    }
+    private static function ntspCommand(string $action):array {
+        return match($action){'find_car'=>['/asc/v1/vc/findCar',['controlType'=>1]],'lock'=>['/asc/v1/vc/lockControl',['lockType'=>'0']],'unlock'=>['/asc/v1/vc/lockControl',['lockType'=>'1']],default=>throw new SdkException('Unsupported Jetour NTSP control action')};
+    }
+    /** Submits a verified fixed action once, without protocol or credential retries. */
+    public function submitNtspControl(string $vin,string $action,?callable $beforeSubmit=null):CommandTicket {
+        [$path,$fields]=self::ntspCommand($action);
+        return $this->submitNtspPrepared($vin,$action,$path,$fields,$beforeSubmit);
+    }
+    /** Submits one catalog action; hardware/account support remains a server decision. */
+    public function submitNtspCommand(string $vin,string $action,array $params,?callable $beforeSubmit=null):CommandTicket {
+        self::vin($vin);$fields=ControlCatalog::prepare($action,$params);ControlCatalog::validateSemantics($action,$fields);
+        return $this->submitNtspPrepared($vin,$action,ControlCatalog::definitions()[$action]['path'],$fields,$beforeSubmit);
+    }
+    private function submitNtspPrepared(string $vin,string $action,string $path,array $fields,?callable $beforeSubmit):CommandTicket {
+        return $this->operation(function()use($vin,$action,$path,$fields,$beforeSubmit):CommandTicket{
+            $this->boundNtsp($vin);if(!$this->usableNtspCredential()){throw new SdkException('Jetour NTSP control credential required');}
+            $this->ntspLastSequence=max((int)floor(microtime(true)*1000),$this->ntspLastSequence+1);
+            $pending=new CommandTicket($vin,$vin.'-'.$this->ntspLastSequence,'jetour-ntsp:'.$action,false,0);$revision=$this->ntspCredentialRevision;
+            if($beforeSubmit!==null){$this->ntspBeforeSubmit=true;try{$beforeSubmit($pending);}finally{$this->ntspBeforeSubmit=false;}}
+            if($revision!==$this->ntspCredentialRevision||!$this->usableNtspCredential()){throw new SdkException('Jetour NTSP credential changed before submission');}
+            $sent=false;$mark=function()use($revision,&$sent):void{
+                if($revision!==$this->ntspCredentialRevision||!$this->usableNtspCredential()){throw new SdkException('Jetour NTSP credential expired before submission');}
+                if($this->ntspCredentialDeadline===null){$this->clearNtspCredential();}$sent=true;
+            };
+            try{$this->ntspRequest($path,['vin'=>$vin,'seq'=>$pending->seq,'clientType'=>1]+$fields,true,$mark);}
+            catch(BusinessException $error){throw $error;}catch(\Throwable $error){if($error instanceof HttpException&&$error->httpStatus===401){throw $error;}if($sent){throw new CommandUncertainException($pending);}throw $error;}
+            return new CommandTicket($vin,$pending->seq,$pending->action,true,0);
+        });
+    }
+    private function ntspReceipt(CommandTicket $ticket,?float $timeout=null):CommandResult {
+        $action=substr($ticket->action,strlen('jetour-ntsp:'));
+        if($ticket->platform!==0||$ticket->action!=='jetour-ntsp:'.$action||!self::ntspTicketAction($action)||strlen($ticket->seq)>64||!preg_match('/^'.preg_quote($ticket->vin,'/').'-[0-9]+$/D',$ticket->seq)){throw new SdkException('Invalid Jetour NTSP ticket');}
+        $this->boundNtsp($ticket->vin);
+        $body=self::ntspObject($this->ntspRequest('/asd/v1/vehicle/control/result',['vin'=>$ticket->vin,'seq'=>$ticket->seq],false,null,$timeout),true);
+        $pending=new CommandResult('pending');$content=$body->content??null;
+        if(!$content instanceof \stdClass){return $pending;}
+        if(property_exists($content,'vin')&&$content->vin!==$ticket->vin){throw new ProtocolException('Jetour NTSP receipt VIN mismatch');}
+        $data=$content->data??null;
+        if($data instanceof \stdClass&&property_exists($data,'seq')&&$data->seq!==$ticket->seq){throw new ProtocolException('Jetour NTSP receipt sequence mismatch');}
+        if(($content->serviceType??null)==='5A02'||!$data instanceof \stdClass||!property_exists($data,'seq')){return $pending;}
+        $code=is_string($data->result??null)||is_int($data->result??null)?(string)$data->result:'';
+        $time=is_string($data->resultTime??null)||is_int($data->resultTime??null)?(string)$data->resultTime:'';
+        $status=match($code){'1','3','4','6'=>'failed','5'=>'intermediate','2'=>in_array($data->hasAsy??null,[1,'1'],true)?'intermediate':'success',default=>'pending'};
+        return new CommandResult($status,$code,$time,is_array($data->reason??null)?$data->reason:[]);
     }
     private const STATE_SIGNALS=['vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
         'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lrbfDoor','rrbfDoor','doorLock',
@@ -205,6 +309,7 @@ final class JetourStspClient {
         });
     }
     private function receipt(CommandTicket $ticket,?float $timeout=null):CommandResult {
+        if($ticket->platform===0||str_starts_with($ticket->action,'jetour-ntsp:')){return $this->ntspReceipt($ticket,$timeout);}
         if($ticket->platform!==2||!str_starts_with($ticket->action,'jetour:')||$ticket->seq==='0'){throw new SdkException('Expected Jetour ticket');}self::credential($ticket->seq,256);
         $value=$this->readVehicle(self::RESULT,$ticket->vin,['sendId'=>$ticket->seq],$timeout);
         if(!is_string($value['status']??null)||$value['status']===''||($value['sendId']??null)!==$ticket->seq){throw new ProtocolException('Jetour receipt mismatch');}return STSP::result($value,$ticket);

@@ -385,21 +385,7 @@ final class Client {
     }
     public function controls(): ControlAPI { return new ControlAPI($this); }
     public static function controlCatalog(): array { return ControlCatalog::definitions(); }
-    private function validateRawControl(string $action,array $params): void {
-        if($action==='seat'){$intents=0;foreach($params as $field=>$value){if($field==='times'){continue;}STSP::seatGrade($value,str_starts_with($field,'thr')?4:3);$intents++;}if($intents===0){throw new SdkException('Seat requires at least one seat intent');}}
-        if (in_array($action,['engine','window','tailgate'],true)&&!($action==='window'&&!array_key_exists('controlType',$params))) {
-            $allowed=$action==='window'?['0','1','2']:['0','1'];
-            if (!in_array($params['controlType']??null,$allowed,true)) { throw new SdkException('controlType must use the protocol string enum'); }
-        }
-        $needsTime=($action==='engine'&&($params['controlType']??null)==='1')||($action==='air'&&($params['airControlType']??null)==='1')||($action==='front_windshield'&&($params['frontWindshieldHeat']??null)==='1');
-        if ($needsTime) {
-            $t=$params['times']??null;
-            $valid=$action==='air'?(is_string($t)&&ctype_digit($t)&&(int)$t>0):(is_int($t)&&$t>0);
-            if (!$valid) { throw new SdkException($action==='air'?'air times must be a positive integer string':'times must be a positive integer'); }
-        }
-        if ($action==='seat'&&isset($params['times'])&&(!is_int($params['times'])||$params['times']<=0)) { throw new SdkException('seat times must be a positive integer'); }
-        if ($action==='sunroof'&&(!is_string($params['skylightType']??null)||!is_string($params['controlType']??null))) { throw new SdkException('sunroof requires skylightType and controlType strings'); }
-    }
+    private function validateRawControl(string $action,array $params): void {ControlCatalog::validateSemantics($action,$params);}
     public function startEngine(int $minutes=15,?string $vin=null): CommandTicket {
         if ($minutes<=0) { throw new SdkException('minutes must be a positive integer; supported durations depend on vehicle'); }
         return $this->submit($vin,'engine_start','/asc/v1/vc/engineControl',['controlType'=>'1','times'=>$minutes]);

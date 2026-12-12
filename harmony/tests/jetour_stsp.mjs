@@ -22,10 +22,10 @@ try {
   const end = prior.indexOf('\n`;', start);
   assert(start > 0 && end > start);
   writeFileSync(join(dir, 'adapter.mjs'), prior.slice(start, end));
-  for (const name of ['Protocol', 'STSP', 'STSPFeatures', 'JetourAccount', 'JetourSTSP']) {
+  for (const name of ['Protocol', 'STSP', 'STSPFeatures', 'ControlCatalogData', 'ControlCatalog', 'NTSPControlValidation', 'JetourAccount', 'JetourSTSP']) {
     const source = readFileSync(new URL(name + '.ets', sourceRoot), 'utf8')
       .replace(/from '@kit\.[^']+'/g, "from './adapter.mjs'")
-      .replace(/from '\.\/(Protocol|STSP|STSPFeatures)'/g, "from './$1.mjs'");
+      .replace(/from '\.\/(Protocol|STSP|STSPFeatures|ControlCatalogData|ControlCatalog|NTSPControlValidation)'/g, "from './$1.mjs'");
     const result = ts.transpileModule(source, { reportDiagnostics: true,
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } });
     assert.equal((result.diagnostics || []).filter(d => d.category === ts.DiagnosticCategory.Error).length, 0, name);
@@ -35,6 +35,7 @@ try {
   const { ProtocolCrypto: C, CommandTicket } = await import('file://' + join(dir, 'Protocol.mjs'));
   const { JetourAccountClient } = await import('file://' + join(dir, 'JetourAccount.mjs'));
   const { StspConfig, StspCrypto } = await import('file://' + join(dir, 'STSP.mjs'));
+  const { ControlCatalog } = await import('file://' + join(dir, 'ControlCatalog.mjs'));
 
   for (const row of vector.crypto) {
     assert.equal(Buffer.from(await StspCrypto.digest('SHA256', row.canonical)).toString('base64').toUpperCase(), row.signature);
@@ -92,8 +93,8 @@ try {
     const cipher = createDecipheriv('aes-128-ecb', keyFor(secret), null);
     return Buffer.concat([cipher.update(Buffer.from(base64, 'base64')), cipher.final()]).toString();
   }
-  function unwrapRequest(base64) {
-    const raw = privateDecrypt({ key: rsa.privateKey, padding: constants.RSA_NO_PADDING }, Buffer.from(base64, 'base64'));
+  function unwrapRequest(base64, privateKey = rsa.privateKey) {
+    const raw = privateDecrypt({ key: privateKey, padding: constants.RSA_NO_PADDING }, Buffer.from(base64, 'base64'));
     assert.equal(raw[0], 0); assert.equal(raw[1], 2);
     const end = raw.indexOf(0, 2); assert(end >= 10);
     return raw.subarray(end + 1).toString();
@@ -278,26 +279,70 @@ try {
   const ntspConfig = profile => StspConfig.fromJson(JSON.stringify({ ...freshConfig, jetour_ntsp: profile }));
   const ntspCount = http => http.calls.filter(call => call.route === ntspVector.request.path).length;
   const stspStateCount = http => http.calls.filter(call => call.route === STATE).length;
+  const NTSP_FIND = '/asc/v1/vc/findCar'; const NTSP_LOCK = '/asc/v1/vc/lockControl';
+  const NTSP_RESULT = '/asd/v1/vehicle/control/result'; const NTSP_PUBLIC_KEY = '/asd/v1/password/getPublicKey';
+  const NTSP_PASSWORD = '/asd/v1/password/valid';
+  const NTSP_CONTROL_PATHS = Object.values(ControlCatalog.paths());
+  const controlCount = http => http.calls.filter(call => NTSP_CONTROL_PATHS.includes(call.route)).length;
   function ntspServer() {
     const http = server(); http.userId = ntspVector.user_id;
     http.list = { bindDtos: [{ vin, platform: '0' }], grantDtos: [] };
     http.ntspReply = { status: 200, body: JSON.stringify({ code: '000000', body: ntspRaw }) };
+    http.controlMode = ''; http.acceptedCode = 'A00079'; http.controlAckBody = null; http.resultBody = null;
+    http.publicKey = rsa.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    http.pinPrivateKey = rsa.privateKey; http.pinToken = 'synthetic-ntsp-control-token'; http.pinTTL = 1000;
+    http.expectedPIN = 'synthetic-pin'; http.expectedCredential = 'synthetic-ntsp-control-token';
     const stspRequest = http.request;
     http.request = async function(method, url, headers, body, timeout) {
       const route = new URL(url).pathname;
-      if (route !== ntspVector.request.path) return stspRequest.call(this, method, url, headers, body, timeout);
+      if (![ntspVector.request.path, ...NTSP_CONTROL_PATHS, NTSP_RESULT, NTSP_PUBLIC_KEY, NTSP_PASSWORD].includes(route)) return stspRequest.call(this, method, url, headers, body, timeout);
       this.calls.push({ method, url, route, headers, body, timeout });
       assert.equal(method, 'POST'); assert.equal(new URL(url).origin, ntspVector.profile.base_url);
-      assert.deepEqual(JSON.parse(body), { vin });
+      const input = JSON.parse(body); const control = NTSP_CONTROL_PATHS.includes(route);
+      if (route === ntspVector.request.path) assert.deepEqual(input, { vin });
+      else if (route === NTSP_RESULT) assert.deepEqual(Object.keys(input).sort(), ['seq', 'vin']);
+      else if (route === NTSP_PUBLIC_KEY) assert.deepEqual(input, { channelCode: 'jetour' });
+      else if (route === NTSP_PASSWORD) {
+        assert.deepEqual(Object.keys(input).sort(), ['channelCode', 'password', 'tid', 'type']);
+        assert.equal(input.channelCode, 'jetour'); assert.equal(input.tid, String(this.userId)); assert.equal(input.type, 0);
+        assert.equal(unwrapRequest(input.password, this.pinPrivateKey), this.expectedPIN);
+        assert(!body.includes(this.expectedPIN));
+      } else {
+        const fields = this.expectedFields ?? (route === NTSP_FIND ? { controlType: 1 } : { lockType: input.lockType });
+        assert.deepEqual(input, { vin, clientType: 1, seq: input.seq, ...fields });
+        assert.match(input.seq, new RegExp('^' + vin + '-[0-9]+$'));
+        if (route === NTSP_LOCK) assert(['0', '1'].includes(input.lockType));
+      }
       assert.equal(headers['Content-Type'], 'application/json'); assert.equal(headers.userId, String(this.userId));
       assert.equal(headers.Authorization, ntspVector.sdk_token); assert.equal(headers['x-App-Id'], 'jetour');
       assert.equal(headers['x-App-Sys'], 'Android'); assert.equal(headers['x-App-Sys-Version'], '33');
       assert.equal(headers['x-Mobile-Model'], 'CheryVehicleSDK'); assert.match(headers.timestamp, /^\d+$/);
-      assert.match(headers.nonce, /^[a-f0-9]{32}$/); assert.equal(timeout, 20000);
-      for (const key of ['Access_token', 'tenantId', 'channelCode', 'channel_code', 'X-BIZ-BRAND']) assert.equal(headers[key], undefined);
-      const canonical = 'vin=' + vin + '&secretKey=' + ntspVector.profile.app_secret + '&nonce=' + headers.nonce +
+      assert.match(headers.nonce, /^[a-f0-9]{32}$/); assert(timeout > 0 && timeout <= 20000);
+      for (const key of ['Access_token', 'tenantId', 'channelCode', 'channel_code', 'X-BIZ-BRAND', 'pcode_token', 'pwd_token']) assert.equal(headers[key], undefined);
+      assert.equal(headers['x-Rc-Pwd'], control ? this.expectedCredential : undefined);
+      const canonical = C.canonical(input) + 'secretKey=' + ntspVector.profile.app_secret + '&nonce=' + headers.nonce +
         '&timestamp=' + headers.timestamp + '&x-App-Id=jetour';
       assert.equal(headers.sign, createHmac('sha256', ntspVector.profile.app_secret).update(canonical).digest('base64').toUpperCase());
+      if (control) {
+        if (this.controlMode === 'lost') throw Error('synthetic network interruption');
+        if (this.controlMode === 'bad-json') return { status: 200, body: 'invalid JSON' };
+        if (this.controlMode === 'bad-envelope') return { status: 200, body: JSON.stringify({ body: null }) };
+        if (this.controlMode === '401') return { status: 401, body: '' };
+        if (this.controlMode === 'business') return { status: 200, body: JSON.stringify({ code: 'A08980', msg: 'synthetic explicit refusal' }) };
+        return { status: 200, body: JSON.stringify({ code: this.acceptedCode, body: this.controlAckBody }) };
+      }
+      if (route === NTSP_PUBLIC_KEY) {
+        const keyBody = { publicKey: this.publicKey, expiresIn: 86400 };
+        return { status: 200, body: JSON.stringify({ code: '000000', body: this.passwordBodiesAsString ? JSON.stringify(keyBody) : keyBody }) };
+      }
+      if (route === NTSP_PASSWORD) {
+        const passwordBody = { jtwToken: this.pinToken, expiresIn: this.pinTTL };
+        return { status: 200, body: JSON.stringify({ code: '000000', body: this.passwordBodiesAsString ? JSON.stringify(passwordBody) : passwordBody }) };
+      }
+      if (route === NTSP_RESULT) {
+        const resultBody = typeof this.resultBody === 'function' ? this.resultBody(input) : this.resultBody;
+        return { status: 200, body: JSON.stringify({ code: '000000', body: resultBody }) };
+      }
       return this.ntspReply;
     };
     return http;
@@ -392,5 +437,259 @@ try {
   ntspHTTP.ntspReply = { status: 200, body: JSON.stringify({ code: '000000', body: { ...ntspRaw, large: '汉'.repeat(400000) } }) };
   assert(ntspHTTP.ntspReply.body.length < 1024 * 1024);
   await assert.rejects(ntspClient.state(vin), error => error.kind === 'protocol'); scenarios++;
+
+  // Explicit NTSP actions have separate wire fields, tickets and credential lifetime.
+  const ctlHTTP = ntspServer();
+  const ctl = new JetourSTSPClient(ntspConfig(ntspVector.profile), ntspVector.sdk_token, 'fixture-device', ctlHTTP);
+  for (const row of ntspVector.controls) assert.equal(await C.sign(row.body, ntspVector.profile.app_secret,
+    ntspVector.request.nonce, ntspVector.request.timestamp, 'jetour'), row.sign);
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  ctl.setControlCredential('synthetic-stsp-credential');
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  const beforeUnsupported = ctlHTTP.calls.length;
+  for (const action of ['engine', 'engine_stop', 'air', 'window', 'raw', 'FindCar', '']) {
+    await assert.rejects(ctl.submitNTSPControl(vin, action), error => error.kind === 'unsupported');
+  }
+  assert.equal(ctlHTTP.calls.length, beforeUnsupported); assert.equal(controlCount(ctlHTTP), 0); scenarios++;
+  for (const value of ['bad token', '\n', '汉', 'x'.repeat(4097), null, 123]) {
+    assert.throws(() => ctl.setNTSPControlCredential(value), error => error.kind === 'invalidInput');
+  }
+  for (const ttl of [true, 1.5, -1, 604800001, Infinity]) {
+    assert.throws(() => ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, ttl), error => error.kind === 'invalidInput');
+  }
+  scenarios++;
+  ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 10000);
+  const tickets = []; let lastSequence = 0;
+  const nativeNow = Date.now;
+  try {
+    Date.now = () => 1797114900560;
+    for (const row of ntspVector.controls) {
+      const before = controlCount(ctlHTTP);
+      const ticket = await ctl.submitNTSPControl(vin, row.action, pending => {
+        assert.equal(pending.accepted, false); assert.equal(pending.platform, 0);
+        assert.equal(pending.action, 'jetour-ntsp:' + row.action); assert.equal(controlCount(ctlHTTP), before);
+        pending.seq = 'synthetic callback mutation';
+      });
+      assert(ticket.accepted); assert.equal(ticket.platform, 0); assert.equal(ticket.action, 'jetour-ntsp:' + row.action);
+      const input = JSON.parse(ctlHTTP.calls.at(-1).body); assert.equal(input.seq, ticket.seq);
+      assert.deepEqual(input, { vin, seq: ticket.seq, clientType: 1, ...row.fields });
+      assert.equal(ctlHTTP.calls.at(-1).route, row.path);
+      const sequence = Number(ticket.seq.slice(vin.length + 1)); assert(sequence > lastSequence); lastSequence = sequence;
+      tickets.push(ticket); Date.now = () => 1797114900000; ctlHTTP.acceptedCode = '000000';
+    }
+  } finally { Date.now = nativeNow; }
+  scenarios++;
+  for (const body of [null, 123, 'synthetic non-JSON acknowledgment', [], {}]) {
+    ctlHTTP.controlAckBody = body;
+    for (const code of ['000000', 'A00079']) {
+      ctlHTTP.acceptedCode = code;
+      assert.equal((await ctl.submitNTSPControl(vin, 'lock')).accepted, true);
+    }
+  }
+  ctlHTTP.controlAckBody = null; scenarios++;
+
+  ctl.setNTSPControlCredential(ctlHTTP.expectedCredential);
+  let beforeControl = controlCount(ctlHTTP);
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock', () => { throw Error('synthetic journal failure'); }));
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock', () => ctl.updateCredentials('changed-in-callback', 'fixture-device')), error => error.kind === 'busy');
+  assert.equal(controlCount(ctlHTTP), beforeControl);
+  await ctl.submitNTSPControl(vin, 'lock');
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  assert.equal(controlCount(ctlHTTP), beforeControl + 1); scenarios++;
+
+  const { systemDateTime } = await import('file://' + join(dir, 'adapter.mjs'));
+  const nativeUptime = systemDateTime.getUptime; let fakeUptime = 1000;
+  try {
+    systemDateTime.getUptime = () => fakeUptime;
+    ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 5); fakeUptime += 5;
+    beforeControl = controlCount(ctlHTTP);
+    await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+    ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 5);
+    await assert.rejects(ctl.submitNTSPControl(vin, 'lock', () => { fakeUptime += 5; }), error => error.kind === 'authentication');
+    assert.equal(controlCount(ctlHTTP), beforeControl);
+    ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 5); ctl.updateCredentials(ntspVector.sdk_token, 'fixture-device');
+    await ctl.submitNTSPControl(vin, 'lock');
+  } finally { systemDateTime.getUptime = nativeUptime; }
+  scenarios++;
+  for (const update of [() => ctl.updateCredentials(ntspVector.sdk_token, 'fixture-device-2'), () => ctl.close()]) {
+    ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 10000); update();
+    ctlHTTP.device = 'fixture-device-2';
+    await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  }
+  ctl.setNTSPControlCredential(ctlHTTP.expectedCredential);
+  await ctl.submitNTSPControl(vin, 'lock'); scenarios++;
+  for (const mode of ['lost', 'bad-json', 'bad-envelope']) {
+    ctl.setNTSPControlCredential(ctlHTTP.expectedCredential); ctlHTTP.controlMode = mode;
+    const before = controlCount(ctlHTTP);
+    await assert.rejects(ctl.submitNTSPControl(vin, 'unlock'), error => error.kind === 'uncertain' &&
+      error.ticket.accepted === false && error.ticket.action === 'jetour-ntsp:unlock' && error.ticket.seq.startsWith(vin + '-'));
+    assert.equal(controlCount(ctlHTTP), before + 1);
+    await assert.rejects(ctl.submitNTSPControl(vin, 'unlock'), error => error.kind === 'authentication');
+  }
+  ctlHTTP.controlMode = 'business'; ctl.setNTSPControlCredential(ctlHTTP.expectedCredential);
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error instanceof JetourNTSPError &&
+    error.code === 'A08980' && error.serverMessage === 'synthetic explicit refusal');
+  ctlHTTP.controlMode = '401'; ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 10000);
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication' && error.code === '401');
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  ctlHTTP.controlMode = ''; scenarios++;
+  ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 10000);
+  ctlHTTP.ntspReply = { status: 401, body: '' };
+  await assert.rejects(ctl.state(vin), error => error.kind === 'authentication');
+  ctlHTTP.ntspReply = { status: 200, body: JSON.stringify({ code: '000000', body: ntspRaw }) };
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  ctl.setNTSPControlCredential(ctlHTTP.expectedCredential, 10000); ctl.updateCredentials('synthetic-replacement-token', 'fixture-device-2');
+  await assert.rejects(ctl.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  ctl.updateCredentials(ntspVector.sdk_token, 'fixture-device-2'); scenarios++;
+
+  const validReceipt = (ticket, extra = {}) => ({ content: { vin, serviceType: '5A01',
+    data: { seq: ticket.seq, result: '2', hasAsy: '0', resultTime: 1797114900560, reason: ['synthetic reason'], ...extra } } });
+  const receiptTicket = tickets[0];
+  for (const row of ntspVector.control_receipts) {
+    ctlHTTP.resultBody = JSON.stringify(validReceipt(receiptTicket, { result: row.result, hasAsy: row.hasAsy }));
+    const result = await ctl.commandResult(receiptTicket);
+    assert.equal(result.status, row.status); assert.equal(result.result, row.result); assert.equal(result.result_code, row.result);
+    assert.equal(result.result_time, '1797114900560'); assert.deepEqual(result.reasons, ['synthetic reason']);
+  }
+  for (const body of [null, '', {}, { content: { serviceType: '5A02' } }, { content: {} },
+    { content: { data: {} } }]) {
+    ctlHTTP.resultBody = body; assert.equal((await ctl.commandResult(receiptTicket)).status, 'pending');
+  }
+  for (const body of ['invalid', [], { content: [] }, { content: { vin: vector.vehicles.expectedVINs[1] } },
+    validReceipt(receiptTicket, { seq: 'wrong-seq' }), { content: { data: [] } },
+    { content: { vin: null } }, validReceipt(receiptTicket, { seq: null }),
+    { content: { vin: vector.vehicles.expectedVINs[1], serviceType: '5A02' } },
+    { content: { serviceType: '5A02', data: { seq: 'wrong-seq' } } }]) {
+    ctlHTTP.resultBody = body; await assert.rejects(ctl.commandResult(receiptTicket), error => error.kind === 'protocol');
+  }
+  ctlHTTP.resultBody = validReceipt(receiptTicket, { hasAsy: true });
+  assert.equal((await ctl.commandResult(receiptTicket)).status, 'success');
+  const beforeInvalidTicket = ctlHTTP.calls.length;
+  for (const ticket of [new CommandTicket(vin, receiptTicket.seq, 'jetour:lock', true, 0),
+    new CommandTicket(vin, vin + '-not-digits', 'jetour-ntsp:lock', true, 0),
+    new CommandTicket(vin, 'wrong-' + '1', 'jetour-ntsp:lock', true, 0),
+    new CommandTicket(vin, vin + '-' + '1'.repeat(65), 'jetour-ntsp:lock', true, 0)]) {
+    await assert.rejects(ctl.commandResult(ticket), error => error.kind === 'unsupported');
+  }
+  assert.equal(ctlHTTP.calls.length, beforeInvalidTicket); scenarios++;
+  ctl.setNTSPControlCredential(ctlHTTP.expectedCredential);
+  ctlHTTP.resultBody = validReceipt(receiptTicket); await ctl.commandResult(receiptTicket); await ctl.state(vin);
+  await ctl.submitNTSPControl(vin, 'lock');
+  let polls = 0; ctlHTTP.resultBody = () => ++polls === 1 ? null : validReceipt(receiptTicket, { result: polls === 2 ? '5' : '2' });
+  assert.equal((await ctl.waitForCommand(receiptTicket, 1000, 1)).status, 'success'); assert.equal(polls, 3);
+  ctlHTTP.resultBody = validReceipt(receiptTicket, { result: '5' });
+  await assert.rejects(ctl.waitForCommand(receiptTicket, 15, 1), error => error.kind === 'timeout' && error.ticket === receiptTicket);
+  scenarios++;
+
+  // Password validation uses normal X509 RSA PKCS1 v1.5; only encrypted PIN bytes reach the wire.
+  const pinHTTP = ntspServer();
+  const pinClient = new JetourSTSPClient(ntspConfig(ntspVector.profile), ntspVector.sdk_token, 'fixture-device', pinHTTP);
+  pinClient.setNTSPControlCredential(pinHTTP.expectedCredential, 10000);
+  for (const [expiresIn, ttl] of [[1234, 1234], [120000.0, 120000], ['5678', 5678], [604800000, 604800000],
+    [undefined, 0], [null, 0], [0, 0], [-1, 0], [true, 0], [1.5, 0], ['1.5', 0], ['120000.0', 0], ['1e3', 0], ['١٢', 0], [604800001, 0]]) {
+    pinHTTP.pinTTL = expiresIn;
+    const info = await pinClient.verifyNTSPControlPassword(vin, pinHTTP.expectedPIN);
+    assert.deepEqual(info, { cache_expires_in_ms: ttl, reusable: ttl > 0 });
+    assert(!JSON.stringify(info).includes(pinHTTP.pinToken)); assert(!pinClient.toString().includes(pinHTTP.pinToken));
+    await pinClient.submitNTSPControl(vin, 'lock');
+    if (ttl === 0) await assert.rejects(pinClient.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  }
+  assert.equal(pinHTTP.calls.filter(call => call.route === NTSP_PUBLIC_KEY).length, 15);
+  assert.equal(pinHTTP.calls.filter(call => call.route === NTSP_PASSWORD).length, 15); scenarios++;
+  for (const password of ['', 'with space', '\n', '汉', 'x'.repeat(65), 123, null]) {
+    const before = pinHTTP.calls.length;
+    await assert.rejects(pinClient.verifyNTSPControlPassword(vin, password), error => error.kind === 'invalidInput');
+    assert.equal(pinHTTP.calls.length, before);
+  }
+  const weak = generateKeyPairSync('rsa', { modulusLength: 1024 });
+  pinClient.setNTSPControlCredential(pinHTTP.expectedCredential, 10000);
+  for (const publicKey of ['invalid', weak.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    Buffer.from('malformed DER').toString('base64')]) {
+    pinHTTP.publicKey = publicKey; const before = pinHTTP.calls.filter(call => call.route === NTSP_PASSWORD).length;
+    await assert.rejects(pinClient.verifyNTSPControlPassword(vin, pinHTTP.expectedPIN), error => error.kind === 'protocol');
+    assert.equal(pinHTTP.calls.filter(call => call.route === NTSP_PASSWORD).length, before);
+  }
+  await assert.rejects(pinClient.submitNTSPControl(vin, 'lock'), error => error.kind === 'authentication');
+  pinHTTP.publicKey = rsa.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'); pinHTTP.pinToken = '';
+  await assert.rejects(pinClient.verifyNTSPControlPassword(vin, pinHTTP.expectedPIN), error => error.kind === 'protocol'); scenarios++;
+  for (const bits of [3072, 4096]) {
+    const pair = generateKeyPairSync('rsa', { modulusLength: bits });
+    pinHTTP.publicKey = pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    pinHTTP.pinPrivateKey = pair.privateKey; pinHTTP.pinToken = pinHTTP.expectedCredential;
+    pinHTTP.passwordBodiesAsString = true;
+    assert.deepEqual(await pinClient.verifyNTSPControlPassword(vin, pinHTTP.expectedPIN), { cache_expires_in_ms: 0, reusable: false });
+  }
+  scenarios++;
+
+  // The full existing catalog is callable without a per-action live-verification gate.
+  assert.equal(ntspVector.catalog_controls.length, 53); assert.equal(new Set(ntspVector.catalog_controls.map(row => row.path)).size, 47);
+  assert.deepEqual(new Set(ntspVector.catalog_controls.map(row => row.action)), new Set(Object.keys(ControlCatalog.all())));
+  const catalogHTTP = ntspServer();
+  const catalog = new JetourSTSPClient(ntspConfig(ntspVector.profile), ntspVector.sdk_token, 'fixture-device', catalogHTTP);
+  catalog.setNTSPControlCredential(catalogHTTP.expectedCredential, 604800000);
+  const catalogBefore = JSON.stringify(ntspVector);
+  for (const row of [...ntspVector.catalog_controls, ...ntspVector.catalog_extra_cases]) {
+    catalogHTTP.expectedFields = row.fields; const before = controlCount(catalogHTTP);
+    const ticket = await catalog.submitNTSPCommand(vin, row.action, row.params, pending => {
+      assert.equal(controlCount(catalogHTTP), before); assert.equal(pending.accepted, false);
+      assert.equal(pending.action, 'jetour-ntsp:' + row.action); assert.equal(pending.platform, 0);
+    });
+    assert.equal(controlCount(catalogHTTP), before + 1); assert.equal(ticket.action, 'jetour-ntsp:' + row.action);
+    assert.equal(ticket.accepted, true); assert.equal(catalogHTTP.calls.at(-1).route, row.path);
+    assert.deepEqual(JSON.parse(catalogHTTP.calls.at(-1).body), { vin, seq: ticket.seq, clientType: 1, ...row.fields });
+    catalogHTTP.resultBody = validReceipt(ticket); assert.equal((await catalog.commandResult(ticket)).status, 'success');
+    assert.equal(catalogHTTP.calls.at(-1).route, NTSP_RESULT);
+    assert.deepEqual(JSON.parse(catalogHTTP.calls.at(-1).body), { vin, seq: ticket.seq });
+    scenarios++;
+  }
+  assert.equal(JSON.stringify(ntspVector), catalogBefore);
+  const nested = { mainSwitch: 1, chargeAppointPlans: [{ switchStatus: 1, startTime: 60, timeConsuming: 15, cycleData: [1, 7] }] };
+  catalogHTTP.expectedFields = structuredClone(nested);
+  await catalog.submitNTSPCommand(vin, 'charge_appoint_control', nested, () => { nested.chargeAppointPlans[0].startTime = 120; });
+  assert.equal(JSON.parse(catalogHTTP.calls.at(-1).body).chargeAppointPlans[0].startTime, 60); scenarios++;
+  const beforeInvalidCatalog = catalogHTTP.calls.length;
+  for (const action of ['unknown', '/asc/v1/vc/engineControl', 'https://arbitrary.invalid/control', '__proto__', 'constructor']) {
+    await assert.rejects(catalog.submitNTSPCommand(vin, action, {}), error => error.kind === 'unsupported');
+  }
+  for (const params of [null, [], 'raw', 123]) await assert.rejects(catalog.submitNTSPCommand(vin, 'engine', params), error => error.kind === 'invalidInput');
+  for (const [action, params] of [
+    ['engine', { controlType: '2' }], ['tailgate', { controlType: '2' }], ['window', { controlType: '3' }],
+    ['engine', { controlType: '1' }], ['engine', { controlType: '1', times: 0 }], ['engine', { controlType: '1', times: '5' }],
+    ['air', { airControlType: '1', times: '0' }], ['air', { airControlType: '1', times: 15 }],
+    ['seat', {}], ['seat', { mSeatHeating: '4' }], ['sunroof', { controlType: '0' }],
+    ['engine', { controlType: '0', vin }], ['engine', { controlType: '0', seq: 'override' }],
+    ['engine', { controlType: '0', clientType: 1 }], ['engine', { controlType: '0', path: '/arbitrary' }],
+    ['charge_appoint_control', { mainSwitch: 1, chargeAppointPlans: [{ switchStatus: 1, startTime: 0, cycleData: ['1'] }] }],
+    ['heating_control', { mainSwitch: 1, airType: 0 }], ['warm_power', { value: '2', code: 'other' }]
+  ]) await assert.rejects(catalog.submitNTSPCommand(vin, action, params), error => error.kind === 'invalidInput');
+  await assert.rejects(catalog.submitNTSPCommand('invalid', 'engine', { controlType: '0' }), error => error.kind === 'invalidInput');
+  assert.equal(catalogHTTP.calls.length, beforeInvalidCatalog); scenarios++;
+  const isolatedHTTP = ntspServer(); const isolated = JetourSTSPClient.fromSession(ntspConfig(ntspVector.profile),
+    { version: 1, provider: 'jetour', sdk_token: ntspVector.sdk_token, device_id: 'fixture-device', pwd_token: 'synthetic-stsp-only' }, isolatedHTTP);
+  await assert.rejects(isolated.submitNTSPCommand(vin, 'engine', { controlType: '0' }), error => error.kind === 'authentication');
+  assert.equal(controlCount(isolatedHTTP), 0); isolated.setNTSPControlCredential(isolatedHTTP.expectedCredential);
+  isolatedHTTP.list.bindDtos[0].platform = 2;
+  await assert.rejects(isolated.submitNTSPCommand(vin, 'engine', { controlType: '0' }), error => error.kind === 'unsupported');
+  assert.equal(controlCount(isolatedHTTP), 0); scenarios++;
+  catalogHTTP.expectedFields = { controlType: '0' }; catalogHTTP.controlMode = 'business';
+  let catalogSentBefore = controlCount(catalogHTTP);
+  await assert.rejects(catalog.submitNTSPCommand(vin, 'engine', { controlType: '0' }), error => error instanceof JetourNTSPError && error.code === 'A08980');
+  assert.equal(controlCount(catalogHTTP), catalogSentBefore + 1); assert.equal(catalogHTTP.calls.at(-1).route, ControlCatalog.paths().engine);
+  catalogHTTP.controlMode = 'bad-json'; catalogSentBefore = controlCount(catalogHTTP); let uncertainTicket;
+  await assert.rejects(catalog.submitNTSPCommand(vin, 'engine', { controlType: '0' }), error => {
+    uncertainTicket = error.ticket; return error.kind === 'uncertain' && error.ticket.action === 'jetour-ntsp:engine' && !error.ticket.accepted;
+  });
+  assert.equal(controlCount(catalogHTTP), catalogSentBefore + 1); assert.equal(catalogHTTP.calls.at(-1).route, ControlCatalog.paths().engine);
+  catalogHTTP.resultBody = validReceipt(uncertainTicket); assert.equal((await catalog.commandResult(uncertainTicket)).status, 'success');
+  catalogHTTP.controlMode = ''; catalog.setNTSPControlCredential(catalogHTTP.expectedCredential);
+  catalogHTTP.expectedFields = { controlType: '1' }; catalogSentBefore = controlCount(catalogHTTP);
+  await assert.rejects(catalog.submitNTSPCommand(vin, 'voltage', { controlType: '1' }, () => { throw Error('synthetic journal failure'); }));
+  assert.equal(controlCount(catalogHTTP), catalogSentBefore);
+  const voltageTicket = await catalog.submitNTSPCommand(vin, 'voltage', { controlType: '1' });
+  assert.equal(voltageTicket.action, 'jetour-ntsp:voltage'); assert.equal(catalogHTTP.calls.at(-1).route, ControlCatalog.paths().voltage);
+  await assert.rejects(catalog.submitNTSPCommand(vin, 'voltage', { controlType: '1' }), error => error.kind === 'authentication');
+  const beforeBadTicket = catalogHTTP.calls.length;
+  await assert.rejects(catalog.commandResult(new CommandTicket(vin, voltageTicket.seq, 'jetour-ntsp:unknown', true, 0)), error => error.kind === 'unsupported');
+  assert.equal(catalogHTTP.calls.length, beforeBadTicket); scenarios++;
   console.log(JSON.stringify({ module: 'JetourSTSP ArkTS source', scenarios, result: 'passed', nativeProvider: 'not tested', liveNetwork: false }));
 } finally { rmSync(dir, { recursive: true, force: true }); }

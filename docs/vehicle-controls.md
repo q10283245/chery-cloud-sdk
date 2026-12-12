@@ -6,6 +6,8 @@
 
 这表示请求路径、字段名、序列化类型与调用入口已经封装，不表示本车具有全部硬件或这批新增指令已实车成功。本目录描述车辆 `platform=0` 的 NTSP 合约；`platform=1` 使用[独立 DTSP 子集适配](dtsp.md)，STSP、BLE 任务不会套用 NTSP 请求。
 
+捷途v0.17.4源码现在复用同一目录，通过独立 `JetourSTSPClient.submitNTSPCommand`（Python `submit_ntsp_command`、Go `SubmitNTSPCommand`、PHP `submitNtspCommand`）开放53个动作，包含未实测项；正常鉴权、NTSP凭证与原回执继续保留，见[捷途调用方式](jetour-ntsp.md)。下文 `controls` 示例属于奇瑞 CheryClient，不应直接套到捷途旧STSP入口。
+
 ## 调用方式
 
 ```python

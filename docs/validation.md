@@ -1,5 +1,9 @@
 # 验证范围
 
+## v0.17.4 捷途NTSP车控公开版（2026-12-12）
+
+在公开源码分支重新执行六端测试：Python160项（4项可选依赖测试跳过）、Go全量与vet、PHP完整回归、Swift107项、Android104项、Harmony契约及Jetour118场景通过。Android Release AAR与禁网Harmony Release HAR构建成功。新目录53动作/47路径以及8补充样例均使用合成HTTP验证，未进行新的登录或实车控制；隐私范围、全部证据与已知问题见[v0.17.4说明](release-v0.17.4.md)。
+
 ## 开源整理时的离线验证
 
 2026-11-28重新执行：Python20项unittest通过；Go `go test ./...`通过；PHP42项检查通过。所有HTTP由合成transport替代，不登录账号、不发送车辆命令。Go vet通过；PHP全部源码语法检查通过；Go→PHP→Go加密缓存互读检查通过；发布检查通过。Python wheel打包通过，并在源码目录外的独立Python3.12环境安装后再次通过20项测试和CLI帮助检查。

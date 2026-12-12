@@ -142,9 +142,12 @@ public struct CommandTicket: Codable, Sendable, Equatable {
 }
 public struct CommandResult: Sendable, Equatable {
   public let status: String, result: String
+  public let resultTime: String
+  public var resultCode: String { result }
   public let reasons: [JSON]
   public let message: String
-  public init(_ status: String, _ result: String = "", reasons: [JSON] = [], message: String = "") {
+  public init(_ status: String, _ result: String = "", reasons: [JSON] = [], message: String = "", resultTime: String = "") {
+    self.resultTime = resultTime
     self.message = message
     self.status = status
     self.result = result

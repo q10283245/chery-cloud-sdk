@@ -28,7 +28,8 @@ class Session(var phone: String = "", var deviceId: String = UUID.randomUUID().t
     }
 }
 data class CommandTicket(val vin: String, val seq: String, val action: String, val accepted: Boolean = true, val platform: Int = 0)
-data class CommandResult(val status: String, val result: String = "", val reasons: JSONArray = JSONArray(), val message: String = "") {
+data class CommandResult(val status: String, val result: String = "", val reasons: JSONArray = JSONArray(), val message: String = "", val resultTime: String = "") {
+    val resultCode: String get() = result
     companion object {
         fun parse(body: Any?, ticket: CommandTicket): CommandResult {
             val content=(body as? JSONObject)?.optJSONObject("content") ?: return CommandResult("pending")

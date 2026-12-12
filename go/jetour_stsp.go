@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -67,6 +66,11 @@ type JetourSTSPClient struct {
 	http                    *Client
 	pcodeToken              string
 	statePaths              map[string]string // vin -> selected state path, cached
+	ntspCredential          string
+	ntspCredentialExpires   time.Time
+	ntspCredentialRevision  uint64
+	ntspLastSequence        int64
+	ntspSubmitting          bool
 }
 
 func (*JetourSTSPClient) String() string   { return "JetourSTSPClient([redacted])" }
@@ -141,6 +145,7 @@ func (c *JetourSTSPClient) UpdateCredentials(sdkToken, deviceID string) error {
 		c.deviceID = deviceID
 		c.statePaths = map[string]string{}
 		c.pcodeToken = ""
+		c.clearNTSPCredential()
 	}
 	return nil
 }
@@ -231,6 +236,7 @@ func (c *JetourSTSPClient) request(ctx context.Context, path string, body map[st
 	}
 	response, e := c.http.request(ctx, "POST", strings.TrimRight(c.cfg.Base, "/")+path, headers, wire)
 	if e != nil {
+		c.invalidateNTSPOnUnauthorized(e)
 		return nil, e
 	}
 	if text(response["status"]) != "SUCCEED" || text(response["errorCode"]) != "200" {
@@ -401,69 +407,13 @@ func (c *JetourSTSPClient) bound(ctx context.Context, vin string) error {
 	return nil
 }
 func (c *JetourSTSPClient) ntspState(ctx context.Context, vin string) (map[string]any, error) {
-	profile := c.cfg.JetourNTSP
-	if profile == nil {
-		return nil, fmt.Errorf("Jetour NTSP profile required")
-	}
-	u, e := url.Parse(profile.BaseURL)
-	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(profile.BaseURL, "#") || (u.Path != "" && u.Path != "/") || profile.Brand != "jetour" || !jetourCredential(profile.AppSecret, 4096) {
-		return nil, fmt.Errorf("invalid Jetour NTSP profile")
-	}
-	body := map[string]any{"vin": vin}
-	wire, e := compact(body)
+	value, e := c.ntspRequest(ctx, "/asd/v1/rt/data", map[string]any{"vin": vin}, false, nil)
 	if e != nil {
 		return nil, e
 	}
-	random := make([]byte, 16)
-	if _, e = rand.Read(random); e != nil {
-		return nil, e
-	}
-	nonce, timestamp := hex.EncodeToString(random), strconv.FormatInt(time.Now().UnixMilli(), 10)
-	signature, e := sign(body, profile.AppSecret, nonce, timestamp, profile.Brand)
+	raw, e := jetourNTSPObject(value, false)
 	if e != nil {
 		return nil, e
-	}
-	const path = "/asd/v1/rt/data"
-	response, e := c.http.requestLimit(ctx, "POST", strings.TrimRight(profile.BaseURL, "/")+path, map[string]string{
-		"Content-Type": "application/json; charset=utf-8", "userId": c.userID, "Authorization": c.token,
-		"x-App-Id": profile.Brand, "x-App-Sys": "Android", "x-App-Sys-Version": "33", "x-Mobile-Model": "CheryVehicleSDK",
-		"nonce": nonce, "timestamp": timestamp, "sign": signature,
-	}, wire, 1024*1024)
-	if e != nil {
-		var httpError *HTTPError
-		if errors.As(e, &httpError) && httpError.Status == http.StatusUnauthorized {
-			for i := range c.key {
-				c.key[i] = 0
-			}
-			c.key = nil
-			c.userID = ""
-		}
-		return nil, e
-	}
-	if text(response["code"]) != "000000" {
-		message := ""
-		for _, field := range []string{"message", "msg", "description"} {
-			if value, ok := response[field].(string); ok && value != "" {
-				message = value
-				break
-			}
-		}
-		return nil, &BusinessError{Code: text(response["code"]), Operation: path, ServerMessage: message}
-	}
-	var raw map[string]any
-	switch value := response["body"].(type) {
-	case string:
-		if len(value) > 1024*1024 || decode([]byte(value), &raw) != nil || raw == nil {
-			return nil, fmt.Errorf("invalid Jetour NTSP state body")
-		}
-	case map[string]any:
-		encoded, e := compact(value)
-		if e != nil || len(encoded) > 1024*1024 {
-			return nil, fmt.Errorf("invalid Jetour NTSP state body")
-		}
-		raw = value
-	default:
-		return nil, fmt.Errorf("invalid Jetour NTSP state body")
 	}
 	if raw["vin"] != vin {
 		return nil, fmt.Errorf("Jetour NTSP state VIN mismatch")
