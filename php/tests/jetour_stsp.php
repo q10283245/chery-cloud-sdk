@@ -35,7 +35,7 @@ final class JetourStspFakeTransport implements Transport {
    $value=['bindDtos'=>[['vin'=>'LVVTEST0000000001','modelCode'=>'bound']],
        'grantDtos'=>[['vin'=>'LVVTEST0000000001','modelCode'=>'grant','nickname'=>'shared-only'],['vin'=>'LVVTEST0000000002']]];
    if($this->mode==='duplicate'){$value['bindDtos'][]=$value['bindDtos'][0];}
-  }elseif(str_ends_with($path,'queryVehStatusEV')){
+  }elseif(str_ends_with($path,'queryVehStatus')||str_ends_with($path,'queryVehStatusEV')){
    $this->states++;$value=['vin'=>$this->mode==='wrong-vin'?'LVVTEST0000000003':$data['vin'],'lockParameter'=>true,'unlockStatus'=>'1','soc'=>null,'trunkDoor'=>'2'];
   }elseif(str_ends_with($path,'remoteControl')){$this->controls++;jetourCheck($data['modelCode']==='fixture-model','explicit model');if($this->mode==='lost'){throw new \CheryVehicleSDK\TransportException('synthetic lost response');}$value=['sendId'=>$this->mode==='bad-ack'?'':'fixture-command'];
   }elseif(str_ends_with($path,'/remote/result')){$value=['sendId'=>$this->mode==='mismatch'?'other':$data['sendId'],'vin'=>$data['vin'],'status'=>$this->mode==='failed'?'CMD_FAILED':'CMD_SUCCEED','failedReason'=>'synthetic refusal'];

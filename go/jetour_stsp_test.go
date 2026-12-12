@@ -137,7 +137,7 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 			if f.mode == "duplicate" {
 				value["bindDtos"] = []any{map[string]any{"vin": "LVVTEST0000000001"}, map[string]any{"vin": "LVVTEST0000000001"}}
 			}
-		case jetourSTSPState:
+		case jetourSTSPState, jetourSTSPStateEV:
 			f.states++
 			vin := body["vin"]
 			if f.mode == "wrong-vin" {

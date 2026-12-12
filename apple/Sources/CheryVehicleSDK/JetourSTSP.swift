@@ -14,24 +14,32 @@ public actor JetourSTSPClient {
   private var authenticated: JSON = .null
   private var discovered: [JSON] = []
   private var active = false
+  private var pcodeToken: String
+  private var statePaths: [String: String] = [:]
 
   public init(sdkToken: String, deviceId: String,
               transport: any HTTPTransport = URLSessionTransport(), timeout: TimeInterval = 20,
-              configuration: JSON? = nil) throws {
-    guard Self.validCredential(sdkToken), Self.validCredential(deviceId), timeout.isFinite, timeout > 0, timeout <= 120 else { throw CheryError.invalidInput }
+              configuration: JSON? = nil, pcodeToken: String = "") throws {
+    guard (pcodeToken.isEmpty || Self.validCredential(pcodeToken, 4096)), Self.validCredential(sdkToken), Self.validCredential(deviceId), timeout.isFinite, timeout > 0, timeout <= 120 else { throw CheryError.invalidInput }
     let config = try configuration ?? STSP.settings()
     guard config["base_url"] == .string("https://jetour.mychery.com:86"),
           Self.validCredential(config["app_id"].text), Self.validCredential(config["app_secret"].text) else { throw CheryError.invalidInput }
     _ = try STSP.publicKey(config)
     self.configuration = config; self.transport = transport; self.timeout = timeout
-    self.token = sdkToken; self.device = deviceId
+    self.token = sdkToken; self.device = deviceId; self.pcodeToken = pcodeToken
+  }
+  /// Sets the login response pwdToken (BFG JWT) sent as the pcode_token header on controls.
+  public func setControlCredential(_ value: String) throws {
+    try begin(); defer { active = false }
+    guard value.isEmpty || Self.validCredential(value, 4096) else { throw CheryError.invalidInput }
+    pcodeToken = value
   }
 
   /// Replacing either credential retires both authentication and discovery caches.
   public func updateCredentials(sdkToken: String, deviceId: String) throws {
     try begin(); defer { active = false }
     guard Self.validCredential(sdkToken), Self.validCredential(deviceId) else { throw CheryError.invalidInput }
-    token = sdkToken; device = deviceId; authenticated = .null; discovered = []
+    token = sdkToken; device = deviceId; authenticated = .null; discovered = []; statePaths = [:]
   }
 
   /// Does not expose session AES material. Construction itself never sends this request.
@@ -47,12 +55,27 @@ public actor JetourSTSPClient {
     return try await fetchVehicles()
   }
 
-  public func state(vin: String) async throws -> JSON {
+  /// ev=nil: auto-select (fuel first, EV fallback, cached per VIN); true=EV; false=fuel.
+  public func state(vin: String, ev: Bool? = nil) async throws -> JSON {
     try begin(); defer { active = false }
     try Self.checkVIN(vin)
     guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
-    return try Self.normalizeState(await request(Self.statePath,
-      body: .object(["userId": authenticated["userId"], "vin": .string(vin)]), key: sessionKey()), vin: vin)
+    let paths: [String]
+    if let forced = ev { paths = [forced ? Self.stateEVPath : Self.statePath] }
+    else if let cached = statePaths[vin] { paths = [cached] }
+    else { paths = [Self.statePath, Self.stateEVPath] }
+    var empty: JSON? = nil
+    var raw: JSON = .null
+    for (i, path) in paths.enumerated() {
+      let value = try await request(path, body: .object(["userId": authenticated["userId"], "vin": .string(vin)]), key: sessionKey())
+      if value["vin"] != .null && value["vin"] != .string(vin) { throw CheryError.protocolError }
+      if ev == nil && i == 0 && path == Self.statePath && paths.count > 1 && !Self.stateHasData(value) { empty = value; continue }
+      raw = value
+      if ev == nil { statePaths[vin] = path }
+      break
+    }
+    if raw == .null { raw = empty ?? .null }
+    return try Self.normalizeState(raw, vin: vin)
   }
 
   public func permissions(vin: String) async throws -> JSON {
@@ -68,8 +91,9 @@ public actor JetourSTSPClient {
   public static func fromSession(_ session: JSON, transport: any HTTPTransport = URLSessionTransport(),
                                  configuration: JSON? = nil) throws -> JetourSTSPClient {
     guard session["version"] == .number(1), session["provider"] == .string("jetour") else { throw CheryError.invalidInput }
+    let pwd = session["pwd_token"].text.isEmpty ? session["pcode_token"].text : session["pwd_token"].text
     return try JetourSTSPClient(sdkToken: session["sdk_token"].text, deviceId: session["device_id"].text,
-                               transport: transport, configuration: configuration)
+                               transport: transport, configuration: configuration, pcodeToken: pwd)
   }
 
   public func scenes(vin: String) async throws -> JSON {
@@ -150,11 +174,22 @@ public actor JetourSTSPClient {
   private static let resultPath = "/app-vehicle/v1/appVehicle/remote/result"
   private static let authPath = "/app-vehicle/v1/appKey/sdkAuth"
   private static let listPath = "/app-btkey/v1/btKey/queryBindList"
-  private static let statePath = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
+  private static let statePath = "/app-vehicle/v2/appVehicle/queryVehStatus"
+  private static let stateEVPath = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
   private static let permissionsPath = "/app-vehicle/v1/appVehicle/getVehFuns"
+  private static let stateSignals: Set<String> = ["vehType","vehStatus","mileage","drivMileage","fuelLevel","soc",
+    "batteryCapacity","electricEnduranceMileage","electricitySurplus","lfbfDoor","rhbfDoor","lrbfDoor","rrbfDoor",
+    "doorLock","lockParameter","fortification","latitude","longitude","uploadTime","acquisitionTime","airCondSwitch","batteryVoltage"]
+  private static func stateHasData(_ raw: JSON) -> Bool {
+    guard raw.object != nil else { return false }
+    return stateSignals.contains { key in
+      let v = raw[key]
+      return v != .null && v != .string("") && v != .string("0xFFFF") && v != .array([]) && v != .object([:])
+    }
+  }
   private func begin() throws { guard !active else { throw CheryError.busy }; active = true }
-  private static func validCredential(_ value: String) -> Bool {
-    !value.isEmpty && value.utf8.count <= 8192 && !value.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 })
+  private static func validCredential(_ value: String, _ max: Int = 8192) -> Bool {
+    !value.isEmpty && value.utf8.count <= max && !value.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 })
   }
   private static func checkVIN(_ value: String) throws {
     guard value.utf8.count == 17, value.range(of: "^[A-HJ-NPR-Z0-9]{17}$", options: .regularExpression) != nil else { throw CheryError.invalidInput }
@@ -214,12 +249,18 @@ public actor JetourSTSPClient {
 
   /// Jetour-specific boolean lockParameter contract; never applies Chery doorLock enums.
   static func normalizeState(_ raw: JSON, vin: String) throws -> JSON {
-    guard var value = raw.object, raw["vin"] == .string(vin) else { throw CheryError.protocolError }
+    // 非 EV 车况响应不带 vin；只在服务端明确返回 vin 时核对。
+    guard var value = raw.object, (raw["vin"] == .null || raw["vin"] == .string(vin)) else { throw CheryError.protocolError }
     if let original = value["doorLock"] { value["stspRawDoorLock"] = original }
     switch raw["lockParameter"] {
     case .bool(true): value["doorLock"] = .string("0")
     case .bool(false): value["doorLock"] = .string("1")
-    default: value["doorLock"] = .string("0xFFFF")
+    default:
+      let fort = raw["fortification"].text
+      if fort == "0" || fort == "1" {
+        value["stspRawFortification"] = raw["fortification"]
+        value["doorLock"] = .string(fort)
+      } else { value["doorLock"] = .string("0xFFFF") }
     }
     for (source,target) in [("lfbfDoor","frontLeftDoor"),("rhbfDoor","frontRightDoor"),
       ("lrbfDoor","backLeftDoor"),("rrbfDoor","backRightDoor")] {
@@ -235,19 +276,20 @@ public actor JetourSTSPClient {
     }
     if let trunk = value["trunkDoor"] {
       value["stspRawTrunkDoor"] = trunk
-      value["trunkDoor"] = .string(trunk.text == "1" ? "1" : trunk.text == "2" ? "0":"0xFFFF")
+      value["trunkDoor"] = .string(trunk.text == "1" ? "1" : trunk.text == "2" ? "0" : trunk.text == "0" ? "0" : "0xFFFF")
     }
     value.removeValue(forKey: "latitude"); value.removeValue(forKey: "longitude")
     return .object(value)
   }
 
   private func request(_ path: String, body: JSON, key: Data?, preparedWire: JSON? = nil) async throws -> JSON {
-    guard [Self.authPath,Self.listPath,Self.statePath,Self.permissionsPath,Self.scenesPath,Self.controlPath,Self.resultPath].contains(path), path != Self.controlPath || key != nil else { throw CheryError.unsupported }
+    guard [Self.authPath,Self.listPath,Self.statePath,Self.stateEVPath,Self.permissionsPath,Self.scenesPath,Self.controlPath,Self.resultPath].contains(path), path != Self.controlPath || key != nil else { throw CheryError.unsupported }
     let wire = try preparedWire ?? Self.wire(path: path,body: body,configuration: configuration,key: key)
+    var headers = ["Content-Type":"application/json; charset=utf-8", "User-Agent":"okhttp/4.12.0",
+        "Access_token":token,"tenantId":"jetour","channelCode":"jetour","channel_code":"jetour","X-BIZ-BRAND":"jetour"]
+    if !pcodeToken.isEmpty { headers["pcode_token"] = pcodeToken }
     let response = try await transport.request(method: "POST",url: URL(string: configuration["base_url"].text + path)!,
-      headers: ["Content-Type":"application/json; charset=utf-8", "User-Agent":"okhttp/4.12.0",
-        "Access_token":token,"tenantId":"jetour","channelCode":"jetour","channel_code":"jetour","X-BIZ-BRAND":"jetour"],
-      body: try wire.compact(),timeout:timeout)
+      headers: headers, body: try wire.compact(),timeout:timeout)
     if response.status == 401 { authenticated = .null; discovered = []; throw CheryError.authentication }
     guard (200...299).contains(response.status) else { throw CheryError.http(response.status) }
     guard response.body.utf8.count <= 2_000_000 else { throw CheryError.protocolError }

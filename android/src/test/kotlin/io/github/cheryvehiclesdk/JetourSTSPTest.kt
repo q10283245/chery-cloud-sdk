@@ -43,7 +43,7 @@ class JetourSTSPTest {
                 assertEquals("synthetic-auth-user",request.getString("userId"))
                 val response = when {
                     path.endsWith("queryBindList") -> { assertEquals("JETOUR",request.getString("brandCode")); list }
-                    path.endsWith("queryVehStatusEV") -> state
+                    path.endsWith("queryVehStatus") || path.endsWith("queryVehStatusEV") -> state
                     path.endsWith("getVehFuns") -> JSONObject().put("vin",request.getString("vin")).put("funs",JSONArray())
                     path.endsWith("getSceneControlTask") -> JSONObject().put("vin",request.getString("vin")).put("tasks",JSONArray())
                     path.endsWith("remoteControl") -> {

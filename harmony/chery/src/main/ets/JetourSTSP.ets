@@ -13,20 +13,38 @@ export class JetourSTSPClient {
   private timeout: number;
   private auth: JsonObject = {};
   private active: boolean = false;
+  private pcodeToken: string = '';
+  private statePaths: Map<string, string> = new Map();
   private static SCENES: string = '/app-vehicle/v1/appVehicle/getSceneControlTask';
   private static CONTROL: string = '/app-vehicle/v1/appVehicle/remoteControl';
   private static RESULT: string = '/app-vehicle/v1/appVehicle/remote/result';
   private static AUTH: string = '/app-vehicle/v1/appKey/sdkAuth';
   private static VEHICLES: string = '/app-btkey/v1/btKey/queryBindList';
-  private static STATE: string = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
+  private static STATE: string = '/app-vehicle/v2/appVehicle/queryVehStatus';
+  private static STATE_EV: string = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
+  private static STATE_SIGNALS: string[] = ['vehType','vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
+    'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lrbfDoor','rrbfDoor','doorLock',
+    'lockParameter','fortification','latitude','longitude','uploadTime','acquisitionTime','airCondSwitch','batteryVoltage'];
+  private static stateHasData(raw: JsonObject): boolean {
+    return JetourSTSPClient.STATE_SIGNALS.some((key: string) => {
+      const v = raw[key]; return v !== null && v !== undefined && v !== '' && v !== '0xFFFF' && !(Array.isArray(v) && v.length === 0);
+    });
+  }
   private static PERMISSIONS: string = '/app-vehicle/v1/appVehicle/getVehFuns';
 
   constructor(config: StspConfig, sdkToken: string, deviceId: string,
-    transport: HTTPTransport = new NativeHTTPTransport(), timeout: number = 20000) {
+    transport: HTTPTransport = new NativeHTTPTransport(), timeout: number = 20000, pcodeToken: string = '') {
     JetourSTSPClient.credentials(sdkToken, deviceId);
     if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 120000) { throw new CheryError('invalidInput'); }
+    if (pcodeToken && !/^[\x21-\x7e]{1,4096}$/.test(pcodeToken)) { throw new CheryError('invalidInput'); }
     this.config = StspConfig.fromJson(JSON.stringify(config));
     this.sdkToken = sdkToken; this.deviceId = deviceId; this.transport = transport; this.timeout = timeout;
+    this.pcodeToken = pcodeToken;
+  }
+  /** Sets the login response pwdToken (BFG JWT) sent as the pcode_token header on controls. */
+  setControlCredential(value: string): void {
+    if (value && !/^[\x21-\x7e]{1,4096}$/.test(value)) { throw new CheryError('invalidInput'); }
+    this.pcodeToken = value;
   }
   toString(): string { return 'JetourSTSPClient(<redacted>)'; }
   private static credentials(sdkToken: string, deviceId: string): void {
@@ -45,7 +63,7 @@ export class JetourSTSPClient {
   updateCredentials(sdkToken: string, deviceId: string): void {
     this.begin(); try {
       JetourSTSPClient.credentials(sdkToken, deviceId);
-      if (sdkToken !== this.sdkToken || deviceId !== this.deviceId) { this.auth = {}; }
+      if (sdkToken !== this.sdkToken || deviceId !== this.deviceId) { this.auth = {}; this.statePaths.clear(); }
       this.sdkToken = sdkToken; this.deviceId = deviceId;
     } finally { this.active = false; }
   }
@@ -66,11 +84,12 @@ export class JetourSTSPClient {
     return result;
   }
   private async request(path: string, body: JsonObject, aesKey?: string, beforeSend?: () => void, timeout: number = this.timeout): Promise<JsonObject> {
-    if (![JetourSTSPClient.AUTH, JetourSTSPClient.VEHICLES, JetourSTSPClient.STATE, JetourSTSPClient.PERMISSIONS, JetourSTSPClient.SCENES, JetourSTSPClient.CONTROL, JetourSTSPClient.RESULT].includes(path)) { throw new CheryError('unsupported'); }
+    if (![JetourSTSPClient.AUTH, JetourSTSPClient.VEHICLES, JetourSTSPClient.STATE, JetourSTSPClient.STATE_EV, JetourSTSPClient.PERMISSIONS, JetourSTSPClient.SCENES, JetourSTSPClient.CONTROL, JetourSTSPClient.RESULT].includes(path)) { throw new CheryError('unsupported'); }
     if ([JetourSTSPClient.SCENES, JetourSTSPClient.CONTROL, JetourSTSPClient.RESULT].includes(path) && aesKey === undefined) { throw new CheryError('authentication'); }
     const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8',
       'User-Agent': 'okhttp/4.12.0', 'Access_token': this.sdkToken, 'tenantId': 'jetour',
       'channelCode': 'jetour', 'channel_code': 'jetour', 'X-BIZ-BRAND': 'jetour' };
+    if (this.pcodeToken !== '') { headers['pcode_token'] = this.pcodeToken; }
     const wire = await this.envelope(path, body, aesKey);
     if (beforeSend !== undefined) { beforeSend(); }
     const response = await this.transport.request('POST', this.config.base_url.replace(/\/+$/, '') + path, headers, JSON.stringify(wire), Math.min(this.timeout, timeout));
@@ -85,7 +104,9 @@ export class JetourSTSPClient {
   }
   static fromSession(config: StspConfig, session: JsonObject, transport: HTTPTransport = new NativeHTTPTransport(), timeout: number = 20000): JetourSTSPClient {
     if (session['version'] !== 1 || session['provider'] !== 'jetour' || typeof session['sdk_token'] !== 'string' || typeof session['device_id'] !== 'string') { throw new CheryError('invalidInput'); }
-    return new JetourSTSPClient(config, session['sdk_token'] as string, session['device_id'] as string, transport, timeout);
+    const pwd = typeof session['pwd_token'] === 'string' ? session['pwd_token'] as string
+      : (typeof session['pcode_token'] === 'string' ? session['pcode_token'] as string : '');
+    return new JetourSTSPClient(config, session['sdk_token'] as string, session['device_id'] as string, transport, timeout, pwd);
   }
   private async readVehicle(path: string, vin: string, extra: JsonObject = {}, timeout: number = this.timeout): Promise<JsonObject> {
     await this.requireVehicle(vin);
@@ -200,12 +221,27 @@ export class JetourSTSPClient {
     const rows = await this.loadVehicles();
     if (!rows.some((row: JsonObject) => row['vin'] === vin)) { throw new CheryError('authentication', 'vehicleNotAuthorized'); }
   }
-  async state(vin: string): Promise<JsonObject> {
+  /** ev: undefined=auto (fuel first, EV fallback, cached per VIN), true=EV, false=fuel. */
+  async state(vin: string, ev?: boolean): Promise<JsonObject> {
     this.begin(); try {
       await this.requireVehicle(vin);
-      const raw = await this.request(JetourSTSPClient.STATE, { 'userId': this.auth['userId'], 'vin': vin }, str(this.auth['aesKey']));
-      this.checkReturnedUser(raw);
-      if (raw['vin'] !== vin) { throw new CheryError('protocol'); }
+      const paths: string[] = ev === true ? [JetourSTSPClient.STATE_EV]
+        : ev === false ? [JetourSTSPClient.STATE]
+        : this.statePaths.has(vin) ? [this.statePaths.get(vin)!]
+        : [JetourSTSPClient.STATE, JetourSTSPClient.STATE_EV];
+      let empty: JsonObject | undefined = undefined;
+      let raw: JsonObject = {};
+      for (let i = 0; i < paths.length; i++) {
+        const path = paths[i];
+        const value = await this.request(path, { 'userId': this.auth['userId'], 'vin': vin }, str(this.auth['aesKey']));
+        this.checkReturnedUser(value);
+        if (value['vin'] !== undefined && value['vin'] !== null && value['vin'] !== vin) { throw new CheryError('protocol'); }
+        if (ev === undefined && i === 0 && path === JetourSTSPClient.STATE && paths.length > 1 && !JetourSTSPClient.stateHasData(value)) { empty = value; continue; }
+        raw = value;
+        if (ev === undefined) { this.statePaths.set(vin, path); }
+        break;
+      }
+      if (Object.keys(raw).length === 0) { raw = empty ?? {}; }
       return normalizeJetourSTSPState(raw);
     } finally { this.active = false; }
   }
@@ -225,7 +261,10 @@ export function normalizeJetourSTSPState(raw: JsonObject): JsonObject {
   const copy = object(JSON.parse(JSON.stringify(raw)) as Object); const out: JsonObject = {};
   Object.keys(copy).forEach((key: string) => { if (key !== 'latitude' && key !== 'longitude') { out[key] = copy[key]; } });
   if (copy['doorLock'] !== undefined) { out['stspRawDoorLock'] = copy['doorLock']; }
-  out['doorLock'] = copy['lockParameter'] === true ? '0' : copy['lockParameter'] === false ? '1' : '0xFFFF';
+  const fort = copy['fortification'];
+  out['doorLock'] = copy['lockParameter'] === true ? '0' : copy['lockParameter'] === false ? '1'
+    : fort === '0' || fort === 0 ? (out['stspRawFortification'] = fort, '0')
+    : fort === '1' || fort === 1 ? (out['stspRawFortification'] = fort, '1') : '0xFFFF';
   const doors: Record<string, string> = { 'lfbfDoor': 'frontLeftDoor', 'rhbfDoor': 'frontRightDoor', 'lrbfDoor': 'backLeftDoor', 'rrbfDoor': 'backRightDoor' };
   Object.keys(doors).forEach((key: string) => {
     const value = copy[key];
@@ -233,7 +272,8 @@ export function normalizeJetourSTSPState(raw: JsonObject): JsonObject {
   });
   if (copy['trunkDoor'] !== undefined) {
     out['stspRawTrunkDoor'] = copy['trunkDoor'];
-    out['trunkDoor'] = copy['trunkDoor'] === '1' || copy['trunkDoor'] === 1 ? '1' : copy['trunkDoor'] === '2' || copy['trunkDoor'] === 2 ? '0' : '0xFFFF';
+    out['trunkDoor'] = copy['trunkDoor'] === '1' || copy['trunkDoor'] === 1 ? '1' : copy['trunkDoor'] === '2' || copy['trunkDoor'] === 2 ? '0'
+      : copy['trunkDoor'] === '0' || copy['trunkDoor'] === 0 ? '0' : '0xFFFF';
   }
   if (copy['soc'] !== undefined) { out['electricitySurplus'] = copy['soc']; }
   if (copy['electricEnduranceMileage'] !== undefined) { out['electricitymileage'] = copy['electricEnduranceMileage']; }

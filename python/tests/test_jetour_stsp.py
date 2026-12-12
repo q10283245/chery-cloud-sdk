@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from chery_vehicle_sdk import JetourSTSPClient, normalize_jetour_stsp_state
 from chery_vehicle_sdk.errors import AuthenticationError, BusinessError, ProtocolError
-from chery_vehicle_sdk.jetour_stsp import AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT
+from chery_vehicle_sdk.jetour_stsp import AUTH, VEHICLES, STATE, STATE_EV, PERMISSIONS, SCENES, CONTROL, RESULT
 from chery_vehicle_sdk.stsp import aes, compact, derived_key, rsa_response
 
 JSON = json
@@ -35,6 +35,7 @@ class Gateway:
         self.command_mode = ""
         self.bad_rsa = False
         self.wrong_user = False
+        self.empty_fuel_state = False  # 模拟电车：燃油端点返回空壳
 
     def close(self):
         pass
@@ -42,7 +43,7 @@ class Gateway:
     def request(self, method, url, *, headers, json, **kwargs):
         wire = json
         route = urlsplit(url).path
-        assert method == 'POST' and route in (AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT)
+        assert method == 'POST' and route in (AUTH, VEHICLES, STATE, STATE_EV, PERMISSIONS, SCENES, CONTROL, RESULT)
         assert kwargs['allow_redirects'] is False
         assert all(headers[k] == 'jetour' for k in ('tenantId', 'channelCode', 'channel_code', 'X-BIZ-BRAND'))
         token = headers['Access_token']
@@ -73,8 +74,10 @@ class Gateway:
                 result = {'sendId': 'other' if self.command_mode == 'wrong-ticket' else body['sendId'],
                           'vin': body['vin'], 'status': 'CMD_FAILED' if self.command_mode == 'failed' else 'CMD_SUCCEED',
                           'failedReason': 'synthetic vehicle refusal' if self.command_mode == 'failed' else ''}
-            elif route == STATE:
+            elif route in (STATE, STATE_EV):
                 result = copy.deepcopy(self.state)
+                if self.empty_fuel_state and route == STATE:
+                    result = {'vin': body['vin'], 'isSupplement': '1', 'isAuth': '1'}
                 result['vin'] = 'L' + '9' * 16 if self.wrong_vin else body['vin']
             else:
                 result = {'vin': body['vin'], 'funs': []}
@@ -133,6 +136,25 @@ class JetourSTSPTests(unittest.TestCase):
             self.assertEqual(value, state[key], key)
         self.assertEqual('chery', self.gateway.config['brand'])  # No global defaults mutation.
         self.assertEqual(1, sum(route == AUTH for route, _, _ in self.gateway.calls))
+
+    def test_state_auto_falls_back_to_ev_and_caches_choice(self):
+        self.gateway.empty_fuel_state = True
+        state = self.client.state(self.vin)
+        for key, value in VECTORS['state']['expected'].items():
+            self.assertEqual(value, state[key], key)
+        routes = [x[0] for x in self.gateway.calls]
+        self.assertIn(STATE, routes)
+        self.assertIn(STATE_EV, routes)  # 空壳后回退到 EV
+        before = len(routes)
+        self.client.state(self.vin)
+        self.assertNotIn(STATE, [x[0] for x in self.gateway.calls[before:]])  # 已缓存，不再试燃油端点
+
+    def test_state_explicit_ev_and_fuel_force_endpoint(self):
+        self.client.state(self.vin, ev=True)
+        self.assertEqual(STATE_EV, [x[0] for x in self.gateway.calls if x[0] in (STATE, STATE_EV)][0])
+        self.gateway.calls.clear()
+        self.client.state(self.vin, ev=False)
+        self.assertEqual(STATE, [x[0] for x in self.gateway.calls if x[0] in (STATE, STATE_EV)][0])
 
     def test_shared_vehicle_permissions_and_missing_car_fail_closed(self):
         granted = VECTORS['vehicles']['expectedVINs'][1]
@@ -257,7 +279,7 @@ class JetourFullFlowTests(unittest.TestCase):
         session = account.login_sms(phone, '123456')
         self.assertEqual('stable-device', calls[-1][1]['json']['deviceId'])
         self.assertEqual('jetour', calls[-1][1]['headers']['channelCode'])
-        self.assertEqual({'version','provider','device_id','access_token','sdk_token'}, set(session))
+        self.assertEqual({'version','provider','device_id','access_token','sdk_token','pwd_token'}, set(session))
         self.assertIsInstance(jetour_client_from_session(session, config=self.gateway.config, http=self.gateway), JetourSTSPClient)
         account.login(phone, 'synthetic-password')
         self.assertEqual('synthetic-password', calls[-1][1]['json']['password'])

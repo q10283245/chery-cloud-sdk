@@ -79,8 +79,15 @@ class JetourAccountClient:
             access = _text(data.get('accessToken'), 'access token')
         except ValueError:
             raise ProtocolError('Invalid Jetour login token data') from None
+        # pwdToken（BFG JWT）是车控必需的 pcode_token 请求头来源。
+        pwd = data.get('pwdToken') or data.get('pcodeToken') or data['externalToken'].get('pwdToken')
         return {'version': 1, 'provider': 'jetour', 'device_id': self.device_id,
-                'sdk_token': sdk, 'access_token': access}
+                'sdk_token': sdk, 'access_token': access,
+                'pwd_token': pwd if self._valid_pwd(pwd) else None}
+
+    @staticmethod
+    def _valid_pwd(value):
+        return isinstance(value, str) and 0 < len(value) <= 4096 and all(33 <= ord(c) <= 126 for c in value)
 
     def login(self, phone, password):
         self._phone(phone)
@@ -113,4 +120,7 @@ def jetour_client_from_session(session, **options):
     """Session contains credentials. Persist it using the host's encrypted storage."""
     if not isinstance(session, dict) or type(session.get('version')) is not int or session.get('version') != 1 or session.get('provider') != 'jetour':
         raise ValueError('Invalid Jetour session')
+    pwd = session.get('pwd_token') or session.get('pcode_token')
+    if pwd:
+        options.setdefault('pcode_token', pwd)
     return JetourSTSPClient(sdk_token=session.get('sdk_token'), device_id=session.get('device_id'), **options)

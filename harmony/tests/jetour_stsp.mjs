@@ -74,7 +74,8 @@ try {
   const vin = vector.vehicles.expectedVINs[0];
   const AUTH = '/app-vehicle/v1/appKey/sdkAuth';
   const LIST = '/app-btkey/v1/btKey/queryBindList';
-  const STATE = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
+  const STATE = '/app-vehicle/v2/appVehicle/queryVehStatus';
+  const STATE_EV = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
   const CONTROL = '/app-vehicle/v1/appVehicle/remoteControl';
   const RESULT = '/app-vehicle/v1/appVehicle/remote/result';
   const SCENES = '/app-vehicle/v1/appVehicle/getSceneControlTask';
@@ -127,7 +128,7 @@ try {
         if (route === LIST) { assert.equal(input.brandCode, 'JETOUR'); return response(this.list, route, token); }
         assert.equal(input.vin, vin);
         let value;
-        if (route === STATE) value = { ...vector.state.input, vin: this.wrongVin ? vector.vehicles.expectedVINs[1] : vin };
+        if (route === STATE || route === STATE_EV) value = { ...vector.state.input, vin: this.wrongVin ? vector.vehicles.expectedVINs[1] : vin };
         else if (route === CONTROL) {
           this.controls++; assert.equal(input.modelCode,'fixture-model');
           if (this.commandMode === 'lost') throw new Error('synthetic interruption');

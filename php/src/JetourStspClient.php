@@ -6,7 +6,8 @@ namespace CheryVehicleSDK;
 final class JetourStspClient {
     private const AUTH='/app-vehicle/v1/appKey/sdkAuth';
     private const VEHICLES='/app-btkey/v1/btKey/queryBindList';
-    private const STATE='/app-vehicle/v2/appVehicle/queryVehStatusEV';
+    private const STATE='/app-vehicle/v2/appVehicle/queryVehStatus';
+    private const STATE_EV='/app-vehicle/v2/appVehicle/queryVehStatusEV';
     private const PERMISSIONS='/app-vehicle/v1/appVehicle/getVehFuns';
     private const SCENES='/app-vehicle/v1/appVehicle/getSceneControlTask';
     private const CONTROL='/app-vehicle/v1/appVehicle/remoteControl';
@@ -17,7 +18,9 @@ final class JetourStspClient {
     private ?string $key=null;
     private string $userId='';
     private bool $busy=false;
-    public function __construct(private string $sdkToken,private string $deviceId,?Transport $transport=null,private float $timeout=20,?array $config=null) {
+    private ?string $pcodeToken=null;
+    private array $statePaths=[];
+    public function __construct(private string $sdkToken,private string $deviceId,?Transport $transport=null,private float $timeout=20,?array $config=null,?string $pcodeToken=null) {
         self::credential($sdkToken,8192);self::credential($deviceId,128);
         if(!is_finite($timeout)||$timeout<=0){throw new SdkException('Invalid Jetour timeout');}
         $this->config=$config??STSP::defaults();
@@ -26,6 +29,12 @@ final class JetourStspClient {
         if($url===false||($url['scheme']??null)!=='https'||empty($url['host'])||isset($url['user'])||isset($url['pass'])||isset($url['query'])||isset($url['fragment'])||!in_array($url['path']??'',['','/'],true)){throw new SdkException('HTTPS Jetour base required');}
         self::credential($this->config['app_id'],256);self::credential($this->config['app_secret'],4096);
         $this->publicKey=STSP::publicKey($this->config);$this->http=$transport??new CurlTransport();
+        if($pcodeToken!==null){self::credential($pcodeToken,4096);$this->pcodeToken=$pcodeToken;}
+    }
+    /** Sets the login response pwdToken (BFG JWT) sent as the pcode_token header on controls. */
+    public function setControlCredential(?string $pcodeToken):void {
+        if($pcodeToken!==null){self::credential($pcodeToken,4096);}
+        $this->operation(function()use($pcodeToken):void{$this->pcodeToken=$pcodeToken;});
     }
     public function __debugInfo():array{return ['client'=>'JetourStspClient [redacted]'];}
     private static function credential(string $value,int $max):void {if($value===''||strlen($value)>$max||trim($value)!==$value||preg_match('/[\x00-\x1f\x7f]/',$value)){throw new SdkException('Invalid Jetour credential');}}
@@ -33,7 +42,7 @@ final class JetourStspClient {
     private function operation(callable $operation):mixed {if($this->busy){throw new SdkException('Jetour operation already in progress');}$this->busy=true;try{return $operation();}finally{$this->busy=false;}}
     public function updateCredentials(string $sdkToken,string $deviceId):void {
         self::credential($sdkToken,8192);self::credential($deviceId,128);
-        $this->operation(function()use($sdkToken,$deviceId):void{if($this->sdkToken!==$sdkToken||$this->deviceId!==$deviceId){$this->key=null;$this->userId='';$this->sdkToken=$sdkToken;$this->deviceId=$deviceId;}});
+        $this->operation(function()use($sdkToken,$deviceId):void{if($this->sdkToken!==$sdkToken||$this->deviceId!==$deviceId){$this->key=null;$this->userId='';$this->sdkToken=$sdkToken;$this->deviceId=$deviceId;$this->statePaths=[];}});
     }
     /** Returns only the SDK-auth user ID; AES material remains private. */
     public function authenticate():string {return $this->operation(function():string{$this->ensureAuth();return $this->userId;});}
@@ -45,7 +54,7 @@ final class JetourStspClient {
         $this->userId=$user;$this->key=substr(md5($value['aesKey']),8,16);
     }
     private function request(string $path,array $body,?string $key,?callable $beforeSend=null,?float $timeout=null):array {
-        if(!in_array($path,[self::AUTH,self::VEHICLES,self::STATE,self::PERMISSIONS,self::SCENES,self::CONTROL,self::RESULT],true)){throw new SdkException('Unsupported Jetour route');}
+        if(!in_array($path,[self::AUTH,self::VEHICLES,self::STATE,self::STATE_EV,self::PERMISSIONS,self::SCENES,self::CONTROL,self::RESULT],true)){throw new SdkException('Unsupported Jetour route');}
         if(in_array($path,[self::SCENES,self::CONTROL,self::RESULT],true)&&$key===null){throw new SdkException('Jetour authentication required');}
         $plain=Crypto::json($body);$app=$this->config['app_id'];
         $fields=['apiCode'=>$path,'appId'=>$app,'body'=>$plain,'randomstr'=>bin2hex(random_bytes(16)),
@@ -54,9 +63,11 @@ final class JetourStspClient {
         $fields['body']=base64_encode($key===null?STSP::rsaEncrypt($plain,$this->publicKey):STSP::aes($plain,$key));
         $wire=Crypto::json($fields);
         if($beforeSend!==null){$beforeSend();}
+        $headers=['Content-Type'=>'application/json; charset=utf-8','User-Agent'=>'okhttp/4.12.0','Access_token'=>$this->sdkToken,
+             'tenantId'=>'jetour','channelCode'=>'jetour','channel_code'=>'jetour','X-BIZ-BRAND'=>'jetour'];
+        if($this->pcodeToken!==null){$headers['pcode_token']=$this->pcodeToken;}
         $response=$this->http->request('POST',rtrim($this->config['base_url'],'/').$path,
-            ['Content-Type'=>'application/json; charset=utf-8','User-Agent'=>'okhttp/4.12.0','Access_token'=>$this->sdkToken,
-             'tenantId'=>'jetour','channelCode'=>'jetour','channel_code'=>'jetour','X-BIZ-BRAND'=>'jetour'],$wire,$timeout===null?$this->timeout:min($this->timeout,$timeout));
+            $headers,$wire,$timeout===null?$this->timeout:min($this->timeout,$timeout));
         if(!is_int($response['status']??null)||$response['status']<200||$response['status']>=300){throw new HttpException(is_int($response['status']??null)?$response['status']:0);}
         $raw=$response['body']??null;if(!is_string($raw)||strlen($raw)>8*1024*1024){throw new ProtocolException('Invalid Jetour response');}
         try{$env=json_decode($raw,true,512,JSON_THROW_ON_ERROR);}catch(\JsonException){throw new ProtocolException('Jetour response is not JSON');}
@@ -97,9 +108,28 @@ final class JetourStspClient {
         return $result;
     }
     private function bound(string $vin):void {self::vin($vin);foreach($this->readVehicles() as $row){if($row['vin']===$vin){return;}}throw new SdkException('Vehicle is not in current Jetour account list');}
-    public function state(string $vin):array {return $this->operation(function()use($vin):array{
-        $this->bound($vin);$raw=$this->request(self::STATE,['userId'=>$this->userId,'vin'=>$vin],$this->key);
-        if(($raw['vin']??null)!==$vin){throw new ProtocolException('Jetour state VIN mismatch');}return self::normalizeState($raw);
+    private const STATE_SIGNALS=['vehType','vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
+        'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lrbfDoor','rrbfDoor','doorLock',
+        'lockParameter','fortification','latitude','longitude','uploadTime','acquisitionTime','airCondSwitch','batteryVoltage'];
+    private static function stateHasData(array $raw):bool {
+        foreach(self::STATE_SIGNALS as $key){if(array_key_exists($key,$raw)&&!in_array($raw[$key],[null,'','0xFFFF'],true)&&$raw[$key]!==[]){return true;}}
+        return false;
+    }
+    /** $ev: null=auto (fuel first, EV fallback, cached per VIN), true=EV, false=fuel. */
+    public function state(string $vin,?bool $ev=null):array {return $this->operation(function()use($vin,$ev):array{
+        $this->bound($vin);
+        $paths=$ev===true?[self::STATE_EV]:($ev===false?[self::STATE]:
+            (isset($this->statePaths[$vin])?[$this->statePaths[$vin]]:[self::STATE,self::STATE_EV]));
+        $empty=null;$raw=[];
+        foreach($paths as $i=>$path){
+            $raw=$this->request($path,['userId'=>$this->userId,'vin'=>$vin],$this->key);
+            if(array_key_exists('vin',$raw)&&$raw['vin']!==$vin){throw new ProtocolException('Jetour state VIN mismatch');}
+            if($ev===null&&$i===0&&$path===self::STATE&&count($paths)>1&&!self::stateHasData($raw)){$empty=$raw;continue;}
+            if($ev===null){$this->statePaths[$vin]=$path;}
+            break;
+        }
+        if($raw===[]){$raw=$empty??[];}
+        return self::normalizeState($raw);
     });}
     public function permissions(string $vin):array {return $this->operation(function()use($vin):array{
         $this->bound($vin);$raw=$this->request(self::PERMISSIONS,['userId'=>$this->userId,'vin'=>$vin],$this->key);
@@ -107,7 +137,8 @@ final class JetourStspClient {
     });}
     public static function fromSession(array $session,?Transport $transport=null,float $timeout=20,?array $config=null):self {
         if(($session['version']??null)!==1||($session['provider']??null)!=='jetour'||!is_string($session['sdk_token']??null)||!is_string($session['device_id']??null)){throw new SdkException('Invalid Jetour session');}
-        return new self($session['sdk_token'],$session['device_id'],$transport,$timeout,$config);
+        $pwd=$session['pwd_token']??$session['pcode_token']??null;
+        return new self($session['sdk_token'],$session['device_id'],$transport,$timeout,$config,is_string($pwd)?$pwd:null);
     }
     public function scenes(string $vin):array {return $this->operation(fn():array=>$this->readVehicle(self::SCENES,$vin));}
     private function readVehicle(string $path,string $vin,array $extra=[],?float $timeout=null):array {

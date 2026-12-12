@@ -32,7 +32,9 @@ final class JetourAccountClient {
     private function session(array $response):array {
         $sdk=$response['data']['externalToken']['sdkToken']??null;$access=$response['data']['accessToken']??null;
         foreach([$sdk,$access] as $token){if(!is_string($token)||!preg_match('/^[\x21-\x7e]{1,8192}$/D',$token)){throw new ProtocolException('Jetour login token missing');}}
-        return ['version'=>1,'provider'=>'jetour','device_id'=>$this->deviceId,'sdk_token'=>$sdk,'access_token'=>$access];
+        $pwd=$response['data']['pwdToken']??$response['data']['externalToken']['pwdToken']??null;
+        if(!is_string($pwd)||!preg_match('/^[\x21-\x7e]{1,4096}$/D',$pwd)){$pwd=null;}
+        return ['version'=>1,'provider'=>'jetour','device_id'=>$this->deviceId,'sdk_token'=>$sdk,'access_token'=>$access,'pwd_token'=>$pwd];
     }
     public function login(string $phone,string $password):array {
         self::phone($phone);if($password===''||strlen($password)>4096){throw new SdkException('Invalid password');}

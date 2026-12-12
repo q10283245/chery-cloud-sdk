@@ -46,7 +46,7 @@ private actor JetourReadFake: HTTPTransport {
       let request = try JSON.parse(String(decoding:raw,as:UTF8.self))
       XCTAssertEqual(request["userId"],.string("synthetic-auth-user"))
       if path.hasSuffix("queryBindList") { XCTAssertEqual(request["brandCode"],.string("JETOUR")); payload = list }
-      else if path.hasSuffix("queryVehStatusEV") { payload = state }
+      else if path.hasSuffix("queryVehStatus") || path.hasSuffix("queryVehStatusEV") { payload = state }
       else if path.hasSuffix("getVehFuns") { payload = .object(["vin":request["vin"],"funs":.array([])]) }
       else if path.hasSuffix("getSceneControlTask") { payload = .object(["vin":request["vin"],"tasks":.array([])]) }
       else if path.hasSuffix("remoteControl") {

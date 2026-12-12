@@ -21,7 +21,8 @@ import javax.crypto.spec.SecretKeySpec
  */
 class JetourSTSPClient(
     config: Config, sdkToken: String, deviceId: String,
-    private val transport: HTTPTransport = NativeHTTPTransport(), private val timeoutMillis: Int = 20_000
+    private val transport: HTTPTransport = NativeHTTPTransport(), private val timeoutMillis: Int = 20_000,
+    pcodeToken: String = ""
 ) {
     private val settings = JSONObject(config.values.getJSONObject("stsp").toString())
     private var token = sdkToken
@@ -30,9 +31,11 @@ class JetourSTSPClient(
     private var discovered: List<JSONObject> = emptyList()
     private var active = false
     private val random = SecureRandom()
+    private var pcodeToken: String = pcodeToken
+    private val statePaths = mutableMapOf<String, String>()
 
     init {
-        require(validCredential(sdkToken) && validCredential(deviceId) && timeoutMillis in 1..120_000)
+        require((pcodeToken.isEmpty() || validCredential(pcodeToken, 4096)) && validCredential(sdkToken) && validCredential(deviceId) && timeoutMillis in 1..120_000)
         require(settings.getString("base_url") == "https://jetour.mychery.com:86")
         require(validCredential(settings.getString("app_id")) && validCredential(settings.getString("app_secret")))
         publicKey(settings)
@@ -41,7 +44,7 @@ class JetourSTSPClient(
 
     @Synchronized fun updateCredentials(sdkToken: String, deviceId: String) = operation {
         require(validCredential(sdkToken) && validCredential(deviceId))
-        token = sdkToken; device = deviceId; authenticated = null; discovered = emptyList()
+        token = sdkToken; device = deviceId; authenticated = null; discovered = emptyList(); statePaths.clear()
     }
     /** Returns userId only; session AES material remains private. */
     @Synchronized fun sdkAuth(): JSONObject = operation {
@@ -49,10 +52,32 @@ class JetourSTSPClient(
         JSONObject().put("userId",authenticated!!.getString("userId"))
     }
     @Synchronized fun vehicles(): List<JSONObject> = operation { fetchVehicles() }
-    @Synchronized fun state(vin: String): JSONObject = operation {
+    /** Sets the login response pwdToken (BFG JWT) sent as the pcode_token header on controls. */
+    @Synchronized fun setControlCredential(value: String) = operation {
+        if (value.isNotEmpty() && !validCredential(value,4096)) throw CheryException("invalidInput")
+        pcodeToken = value
+    }
+    /** ev=null: auto-select (fuel first, EV fallback, cached per VIN); true=EV; false=fuel. */
+    @Synchronized fun state(vin: String, ev: Boolean? = null): JSONObject = operation {
         checkVIN(vin)
         if (fetchVehicles().none { it.getString("vin") == vin }) throw CheryException("authentication")
-        normalizeState(request(STATE,JSONObject().put("userId",authenticated!!.getString("userId")).put("vin",vin),sessionKey()),vin)
+        val paths = when {
+            ev == true -> listOf(STATE_EV)
+            ev == false -> listOf(STATE)
+            statePaths.containsKey(vin) -> listOf(statePaths[vin]!!)
+            else -> listOf(STATE, STATE_EV)
+        }
+        var empty: JSONObject? = null
+        var raw: JSONObject? = null
+        for ((i,path) in paths.withIndex()) {
+            val value = request(path,JSONObject().put("userId",authenticated!!.getString("userId")).put("vin",vin),sessionKey())
+            if (value.has("vin") && !value.isNull("vin") && value.opt("vin") != vin) throw CheryException("protocol")
+            if (ev == null && i == 0 && path == STATE && paths.size > 1 && !stateHasData(value)) { empty = value; continue }
+            raw = value
+            if (ev == null) statePaths[vin] = path
+            break
+        }
+        normalizeState(raw ?: empty ?: JSONObject(), vin)
     }
     @Synchronized fun permissions(vin: String): JSONObject = operation {
         checkVIN(vin)
@@ -168,13 +193,15 @@ class JetourSTSPClient(
     }
     private fun request(path: String, body: JSONObject, key: ByteArray?, beforeSend: (() -> Unit)? = null,
                         requestTimeoutMillis: Int = timeoutMillis): JSONObject {
-        if (path !in setOf(AUTH,LIST,STATE,PERMISSIONS,SCENES,CONTROL,RESULT) || (path in setOf(SCENES,CONTROL,RESULT) && key == null)) throw CheryException("unsupported")
+        if (path !in setOf(AUTH,LIST,STATE,STATE_EV,PERMISSIONS,SCENES,CONTROL,RESULT) || (path in setOf(SCENES,CONTROL,RESULT) && key == null)) throw CheryException("unsupported")
         val prepared = wire(path, body, key).toString()
         if (path == CONTROL) beforeSend?.invoke()
-        val response = transport.request("POST",settings.getString("base_url") + path,
-            mapOf("Content-Type" to "application/json; charset=utf-8","User-Agent" to "okhttp/4.12.0",
+        val headers = mutableMapOf("Content-Type" to "application/json; charset=utf-8","User-Agent" to "okhttp/4.12.0",
                 "Access_token" to token,"tenantId" to "jetour","channelCode" to "jetour",
-                "channel_code" to "jetour","X-BIZ-BRAND" to "jetour"),prepared,requestTimeoutMillis)
+                "channel_code" to "jetour","X-BIZ-BRAND" to "jetour")
+        if (pcodeToken.isNotEmpty()) headers["pcode_token"] = pcodeToken
+        val response = transport.request("POST",settings.getString("base_url") + path,
+            headers,prepared,requestTimeoutMillis)
         if (response.status == 401) { authenticated = null; discovered = emptyList(); throw CheryException("authentication") }
         if (response.status !in 200..299) throw CheryException("http",response.status.toString())
         if (response.body.toByteArray(Charsets.UTF_8).size > 2_000_000) throw CheryException("protocol")
@@ -204,16 +231,24 @@ class JetourSTSPClient(
         private const val RESULT = "/app-vehicle/v1/appVehicle/remote/result"
         fun fromSession(config: Config, session: JSONObject, transport: HTTPTransport = NativeHTTPTransport()): JetourSTSPClient {
             require(session.opt("version") == 1 && session.opt("provider") == "jetour")
-            return JetourSTSPClient(config, session.getString("sdk_token"), session.getString("device_id"), transport)
+            val pwd = session.optString("pwd_token", session.optString("pcode_token", ""))
+            return JetourSTSPClient(config, session.getString("sdk_token"), session.getString("device_id"), transport, pcodeToken = pwd)
         }
 
         private const val AUTH = "/app-vehicle/v1/appKey/sdkAuth"
         private const val LIST = "/app-btkey/v1/btKey/queryBindList"
-        private const val STATE = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
+        private const val STATE = "/app-vehicle/v2/appVehicle/queryVehStatus"
+        private const val STATE_EV = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
         private const val PERMISSIONS = "/app-vehicle/v1/appVehicle/getVehFuns"
+        private val STATE_SIGNALS = setOf("vehType","vehStatus","mileage","drivMileage","fuelLevel","soc","batteryCapacity",
+            "electricEnduranceMileage","electricitySurplus","lfbfDoor","rhbfDoor","lrbfDoor","rrbfDoor","doorLock",
+            "lockParameter","fortification","latitude","longitude","uploadTime","acquisitionTime","airCondSwitch","batteryVoltage")
+        private fun stateHasData(raw: JSONObject): Boolean = STATE_SIGNALS.any { key ->
+            raw.has(key) && !raw.isNull(key) && raw.opt(key).let { it !is String || (it.isNotEmpty() && it != "0xFFFF") }
+        }
         fun bundled(context: Context, sdkToken: String, deviceId: String, transport: HTTPTransport = NativeHTTPTransport(), timeoutMillis: Int = 20_000) =
             JetourSTSPClient(Config.bundled(context),sdkToken,deviceId,transport,timeoutMillis)
-        private fun validCredential(value: String) = value.isNotEmpty() && value.toByteArray(Charsets.UTF_8).size <= 8192 && value.none { it.code < 33 || it.code == 127 }
+        private fun validCredential(value: String, max: Int = 8192) = value.isNotEmpty() && value.toByteArray(Charsets.UTF_8).size <= max && value.none { it.code < 33 || it.code == 127 }
         private fun checkVIN(vin: String) { if (!Regex("[A-HJ-NPR-Z0-9]{17}").matches(vin)) throw CheryException("invalidInput") }
         internal fun normalizeUserID(value: Any?): String {
             if (value is String && value.isNotEmpty() && value.length <= 128 && value.all { it.code in 33..126 }) return value
@@ -281,10 +316,17 @@ class JetourSTSPClient(
             return merged.values.toList()
         }
         internal fun normalizeState(raw: JSONObject, vin: String): JSONObject {
-            if (raw.opt("vin") != vin) throw CheryException("protocol")
+            if (raw.has("vin") && !raw.isNull("vin") && raw.opt("vin") != vin) throw CheryException("protocol")
             val out = JSONObject(raw.toString())
             if (raw.has("doorLock")) out.put("stspRawDoorLock",raw.get("doorLock"))
-            out.put("doorLock",when (raw.opt("lockParameter")) { true -> "0"; false -> "1"; else -> "0xFFFF" })
+            val fort = raw.opt("fortification")
+            out.put("doorLock",when {
+                raw.opt("lockParameter") === true -> "0"
+                raw.opt("lockParameter") === false -> "1"
+                fort == "0" || fort == 0 -> { out.put("stspRawFortification",fort); "0" }
+                fort == "1" || fort == 1 -> { out.put("stspRawFortification",fort); "1" }
+                else -> "0xFFFF"
+            })
             for ((source,target) in listOf("lfbfDoor" to "frontLeftDoor","rhbfDoor" to "frontRightDoor","lrbfDoor" to "backLeftDoor","rrbfDoor" to "backRightDoor")) {
                 val value = raw.opt(source)
                 val valid = (value is String && value in setOf("0","1")) ||
@@ -295,7 +337,11 @@ class JetourSTSPClient(
                 if (out.has(source)) out.put(target,out.get(source))
             if (out.has("trunkDoor")) {
                 out.put("stspRawTrunkDoor",raw.get("trunkDoor"))
-                out.put("trunkDoor",when (raw.opt("trunkDoor")) { "1",1 -> "1"; "2",2 -> "0"; else -> "0xFFFF" })
+                out.put("trunkDoor",when (val td = raw.opt("trunkDoor")) {
+                    "1",1 -> "1"; "2",2 -> "0"
+                    "0",0 -> "0"  // 非 EV 字段：0=关闭，保留
+                    else -> if (td is String || td is Number) td.toString() else "0xFFFF"
+                })
             }
             out.remove("latitude"); out.remove("longitude")
             return out
