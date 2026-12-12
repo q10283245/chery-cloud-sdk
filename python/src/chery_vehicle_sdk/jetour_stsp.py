@@ -14,7 +14,8 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-from .errors import AuthenticationError, BusinessError, ProtocolError, TransportError
+from .errors import AuthenticationError, BusinessError, ProtocolError, TransportError, UnsupportedFeature
+from .crypto import ntsp_sign, random_nonce
 from . import stsp
 from .models import CommandTicket
 from .errors import CommandTimeout, CommandUncertain
@@ -29,6 +30,7 @@ PERMISSIONS = '/app-vehicle/v1/appVehicle/getVehFuns'
 SCENES = '/app-vehicle/v1/appVehicle/getSceneControlTask'
 CONTROL = '/app-vehicle/v1/appVehicle/remoteControl'
 RESULT = '/app-vehicle/v1/appVehicle/remote/result'
+NTSP_STATE = '/asd/v1/rt/data'
 _ROUTES = frozenset((AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT))
 _RESPONSE_PREFIX = '/jetour.mychery.com:86'
 # 服务端对“错误类型”的车况接口返回空壳：只有 vin/isSupplement/isAuth，
@@ -277,8 +279,11 @@ class JetourSTSPClient:
     def _bound_read(self, path, vin):
         with self._lock:
             vin = _vin(vin)
-            if not any(row['vin'] == vin for row in self.vehicles()):
-                raise AuthenticationError('Vehicle not in current Jetour account list')
+            car = self._require_vehicle(vin)
+            if self._platform(car) == '0':
+                if path != STATE:
+                    raise UnsupportedFeature('Jetour NTSP currently supports state reads only')
+                return self._ntsp_state(vin)
             auth = self._ensure_auth()
             result = self._request(path, {'userId': auth['userId'], 'vin': vin}, key=auth['key'])
             self._check_returned_user(result)
@@ -292,8 +297,9 @@ class JetourSTSPClient:
         ev=True/False 强制使用 EV/燃油端点。"""
         with self._lock:
             vin = _vin(vin)
-            if not any(row['vin'] == vin for row in self.vehicles()):
-                raise AuthenticationError('Vehicle not in current Jetour account list')
+            car = self._require_vehicle(vin)
+            if self._platform(car) == '0':
+                return self._ntsp_state(vin)
             auth = self._ensure_auth()
             if ev is not None and type(ev) is not bool:
                 raise ValueError('ev must be a boolean or None')
@@ -324,6 +330,75 @@ class JetourSTSPClient:
     def permissions(self, vin):
         return self._bound_read(PERMISSIONS, vin)
 
+    @staticmethod
+    def _platform(car):
+        value = car.get('platform')
+        # Older explicit STSP integrations did not include this metadata.
+        if value is None:
+            return '2'
+        if isinstance(value, bool):
+            raise UnsupportedFeature('Unsupported Jetour vehicle platform')
+        if value in (0, 2) and isinstance(value, (int, float)):
+            return str(int(value))
+        if isinstance(value, str) and value in ('0', '2'):
+            return value
+        raise UnsupportedFeature('Unsupported Jetour vehicle platform')
+
+    def _ntsp_state(self, vin):
+        profile = self._config.get('jetour_ntsp')
+        if not isinstance(profile, dict):
+            raise UnsupportedFeature('Jetour NTSP configuration is required')
+        if not isinstance(profile.get('base_url'), str):
+            raise ValueError('Invalid Jetour NTSP configuration')
+        target = urlsplit(profile['base_url'])
+        if (target.scheme != 'https' or not target.netloc or target.username is not None or
+                target.password is not None or target.query or target.fragment or target.path not in ('', '/') or
+                profile.get('brand') != 'jetour'):
+            raise ValueError('Invalid Jetour NTSP configuration')
+        secret = _text(profile.get('app_secret'), 'NTSP application configuration', 4096)
+        auth = self._ensure_auth()
+        body = {'vin': vin}
+        timestamp, nonce = str(int(time.time() * 1000)), random_nonce()
+        headers = {'Content-Type': 'application/json', 'userId': auth['userId'],
+                   'Authorization': self._sdk_token, 'x-App-Id': 'jetour',
+                   'x-App-Sys': 'Android', 'x-App-Sys-Version': '33', 'x-Mobile-Model': 'CheryVehicleSDK',
+                   'timestamp': timestamp, 'nonce': nonce,
+                   'sign': ntsp_sign(body, secret, nonce, timestamp, 'jetour')}
+        try:
+            response = self.http.request('POST', profile['base_url'].rstrip('/') + NTSP_STATE,
+                                         headers=headers, json=body, timeout=self.timeout, allow_redirects=False)
+        except requests.RequestException:
+            raise TransportError('Jetour NTSP transport failed; request not retried') from None
+        if response.status_code == 401:
+            self._auth = None
+            raise AuthenticationError('Jetour NTSP HTTP 401')
+        if response.status_code != 200:
+            raise TransportError('Jetour NTSP HTTP status ' + str(response.status_code))
+        if len(response.content) > 1024 * 1024:
+            raise ProtocolError('Jetour NTSP response exceeds limit')
+        try:
+            value = response.json()
+        except (ValueError, TypeError):
+            raise ProtocolError('Jetour NTSP response is not JSON') from None
+        if not isinstance(value, dict):
+            raise ProtocolError('Jetour NTSP response must be an object')
+        if str(value.get('code')) != '000000':
+            message = next((value[key] for key in ('message', 'msg', 'description')
+                            if isinstance(value.get(key), str) and value[key]), '')
+            raise BusinessError(value.get('code', 'missing'), NTSP_STATE,
+                                server_message=message)
+        raw = value.get('body')
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (ValueError, TypeError):
+                raise ProtocolError('Invalid Jetour NTSP state body') from None
+        if not isinstance(raw, dict) or raw.get('vin') != vin:
+            raise ProtocolError('Jetour NTSP state VIN mismatch or missing object')
+        # NTSP already emits its own canonical door/lock fields. STSP's bool
+        # lockParameter and door remapping would destroy these values.
+        return raw
+
 
     def scenes(self, vin):
         with self._lock:
@@ -348,7 +423,7 @@ class JetourSTSPClient:
         if before_submit is not None and not callable(before_submit):
             raise ValueError('before_submit must be callable')
         with self._lock:
-            self._require_vehicle(vin)
+            self._require_vehicle(vin, stsp_only=True)
             pending = CommandTicket(vin, '', 'jetour:' + action, accepted=False, platform=2)
             sent = False
             binding = (self._sdk_token, self._device_id, self._auth)
@@ -374,13 +449,18 @@ class JetourSTSPClient:
                 raise
             return CommandTicket(vin, send_id, 'jetour:' + action, platform=2)
 
-    def _require_vehicle(self, vin):
-        if not any(row['vin'] == vin for row in self.vehicles()):
+    def _require_vehicle(self, vin, *, stsp_only=False):
+        car = next((row for row in self.vehicles() if row['vin'] == vin), None)
+        if car is None:
             raise AuthenticationError('Vehicle not present in current Jetour account')
+        platform = self._platform(car)
+        if stsp_only and platform != '2':
+            raise UnsupportedFeature('Jetour NTSP currently supports state reads only')
+        return car
 
     def _read_vehicle(self, path, vin, *, extra=None, timeout=None):
         vin = _vin(vin)
-        self._require_vehicle(vin)
+        self._require_vehicle(vin, stsp_only=True)
         result = self._request(path, {'userId': self._auth['userId'], 'vin': vin, **(extra or {})},
                                key=self._auth['key'], timeout=timeout)
         self._check_returned_user(result)

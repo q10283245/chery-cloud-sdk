@@ -151,6 +151,9 @@ func (c *Client) SetControlCredential(value string) error {
 }
 func (c *Client) save() error { return c.store.Save(cleanSession(c.session)) }
 func (c *Client) request(ctx context.Context, method, address string, headers map[string]string, body []byte) (map[string]any, error) {
+	return c.requestLimit(ctx, method, address, headers, body, 8*1024*1024)
+}
+func (c *Client) requestLimit(ctx context.Context, method, address string, headers map[string]string, body []byte, limit int64) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	r, e := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(body))
@@ -171,8 +174,8 @@ func (c *Client) request(ctx context.Context, method, address string, headers ma
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil, &HTTPError{res.StatusCode}
 	}
-	data, e := io.ReadAll(io.LimitReader(res.Body, 8*1024*1024+1))
-	if e != nil || len(data) > 8*1024*1024 {
+	data, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if e != nil || int64(len(data)) > limit {
 		return nil, fmt.Errorf("response missing or too large")
 	}
 	var out map[string]any

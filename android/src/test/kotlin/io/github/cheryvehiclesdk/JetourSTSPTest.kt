@@ -16,8 +16,10 @@ class JetourSTSPTest {
     private inner class Fake : HTTPTransport {
         val old = fixture("stsp_vectors")
         val vectors = fixture("jetour_stsp_vectors")
+        val ntsp = fixture("jetour_ntsp_vectors")
         val settings = JSONObject().put("base_url","https://jetour.mychery.com:86").put("app_id","fixture-app")
             .put("app_secret","fixture-secret").put("brand","chery").put("public_key_base64",old.getString("public_key_base64"))
+            .put("jetour_ntsp",ntsp.getJSONObject("profile"))
         private val publicKey = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(old.getString("public_key_base64")))) as RSAPublicKey
         private val auth = JSONObject(String(JetourSTSPClient.recover(Base64.getDecoder().decode(old.getString("auth")),publicKey),Charsets.UTF_8))
         private val key = JetourSTSPClient.derivedKey(auth.getString("aesKey"))
@@ -32,8 +34,25 @@ class JetourSTSPTest {
         var code = "200"
         var commandMode = ""
         var controls = 0
+        var ntspReply = JSONObject().put("code","000000").put("body",ntsp.getJSONObject("state"))
+        var ntspStatus = 200
+        fun ntspPlatform(value: Any) {
+            list = JSONObject().put("bindDtos",JSONArray().put(JSONObject().put("vin",ntsp.getString("vin")).put("platform",value))).put("grantDtos",JSONArray())
+        }
         override fun request(method: String,url: String,headers: Map<String,String>,body: String?,timeoutMillis: Int): HTTPResponse {
             val endpoint = URL(url); val path = endpoint.path
+            if (path == "/asd/v1/rt/data") {
+                routes.add(path); tokens.add(headers["Authorization"] ?: "")
+                assertEquals("POST",method);assertEquals("ntsp.example.invalid",endpoint.host)
+                val payload = JSONObject(body!!)
+                assertEquals(setOf("vin"),payload.keys().asSequence().toSet());assertEquals(ntsp.getString("vin"),payload.getString("vin"))
+                assertEquals("synthetic-auth-user",headers["userId"]);assertEquals("fixture-token",headers["Authorization"])
+                assertEquals("application/json",headers["Content-Type"]);assertEquals("jetour",headers["x-App-Id"])
+                assertEquals("Android",headers["x-App-Sys"]);assertEquals("33",headers["x-App-Sys-Version"]);assertEquals("CheryVehicleSDK",headers["x-Mobile-Model"])
+                for(name in listOf("Access_token","tenantId","channelCode","channel_code","X-BIZ-BRAND"))assertFalse(headers.containsKey(name))
+                assertEquals(ProtocolCrypto.sign(payload,ntsp.getJSONObject("profile").getString("app_secret"),headers.getValue("nonce"),headers.getValue("timestamp"),"jetour"),headers["sign"])
+                return HTTPResponse(ntspStatus,ntspReply.toString())
+            }
             assertEquals("POST",method); assertEquals("jetour.mychery.com",endpoint.host); assertEquals(86,endpoint.port)
             assertEquals("jetour",headers["tenantId"]); assertEquals("jetour",headers["channelCode"]); assertEquals("jetour",headers["X-BIZ-BRAND"])
             routes.add(path); tokens.add(headers["Access_token"] ?: "")
@@ -51,6 +70,7 @@ class JetourSTSPTest {
                     path.endsWith("getSceneControlTask") -> JSONObject().put("vin",request.getString("vin")).put("tasks",JSONArray())
                     path.endsWith("remoteControl") -> {
                         controls++; assertEquals("fixture-model",request.getString("modelCode"))
+                        if(commandMode=="password"){assertEquals("654321",request.getString("pcode"));return HTTPResponse(200,"{\"status\":\"FAILED\",\"errorCode\":\"508\",\"errorMessage\":\"车控密码错误\"}")}
                         if(commandMode=="lost")throw CheryException("transport")
                         JSONObject().put("sendId",if(commandMode=="bad-ack")"" else "fixture-command")
                     }
@@ -112,6 +132,74 @@ class JetourSTSPTest {
         client.updateCredentials("synthetic-next-token","stable-device");submit(null)
         client.setControlCredential("synthetic-control-B");client.setControlCredential("");submit(null)
         client.setControlCredential("synthetic-control-B");client.updateCredentials("synthetic-next-token","next-device");submit(null)
+    }
+    @Test fun ntspSharedSignatureRoutingAndRawState() {
+        val vector=fixture("jetour_ntsp_vectors");val request=vector.getJSONObject("request");val profile=vector.getJSONObject("profile")
+        assertEquals(request.getString("sign"),ProtocolCrypto.sign(request.getJSONObject("body"),profile.getString("app_secret"),request.getString("nonce"),request.getString("timestamp"),"jetour"))
+        for(platform in listOf<Any>("0",0,0.0)) {
+            val http=Fake();http.ntspPlatform(platform);val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+            val raw=client.state(vector.getString("vin"));assertEquals(vector.getJSONObject("state").toString(),raw.toString())
+            assertEquals("0",raw.getString("doorLock"));assertEquals("1",raw.getString("frontLeftDoor"));assertFalse(raw.has("stspRawDoorLock"))
+            http.ntspReply.put("body",vector.getJSONObject("state").toString());assertEquals(raw.toString(),client.state(vector.getString("vin")).toString())
+            assertEquals(2,http.routes.count{it=="/asd/v1/rt/data"});assertEquals(2,http.routes.count{it.endsWith("queryBindList")});assertFalse(http.routes.any{it.endsWith("queryVehStatusEV")})
+        }
+    }
+    @Test fun unsupportedPlatformsAndNtspControlsNeverReachStsp() {
+        for(platform in listOf<Any>(false,true,1,3,"garbage")) {
+            val http=Fake();http.ntspPlatform(platform);val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+            assertEquals("unsupported",assertThrows(CheryException::class.java){client.state(http.ntsp.getString("vin"))}.kind);assertEquals(2,http.routes.size)
+        }
+        val http=Fake();http.ntspPlatform("0");val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http);val vin=http.ntsp.getString("vin")
+        assertEquals("unsupported",assertThrows(CheryException::class.java){client.permissions(vin)}.kind)
+        assertEquals("unsupported",assertThrows(CheryException::class.java){client.scenes(vin)}.kind)
+        assertEquals("unsupported",assertThrows(CheryException::class.java){client.submitCommand(vin,JSONObject().put("code","FindCar"),"fixture-model")}.kind)
+        assertEquals("unsupported",assertThrows(CheryException::class.java){client.commandResult(CommandTicket(vin,"fixture-command","jetour:lock",platform=2))}.kind)
+        assertTrue(http.routes.all{it.endsWith("sdkAuth") || it.endsWith("queryBindList")})
+    }
+    @Test fun explicitStspAndNullPlatformKeepLegacyState() {
+        for(platform in listOf<Any>("2",2,2.0,JSONObject.NULL)) {
+            val http=Fake();http.list=JSONObject().put("bindDtos",JSONArray().put(JSONObject().put("vin","LVVTEST0000000001").put("platform",platform))).put("grantDtos",JSONArray())
+            val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+            assertEquals("0",client.state("LVVTEST0000000001").getString("doorLock"));assertEquals("/app-vehicle/v2/appVehicle/queryVehStatus",http.routes.last())
+        }
+    }
+    @Test fun ntspRejectionsNeverFallbackAnd401RetiresAuthentication() {
+        for(body in listOf<Any>(JSONObject().put("vin","LVVTEST0000000009"),JSONArray(),JSONObject.NULL,"not json")) {
+            val http=Fake();http.ntspPlatform(0);http.ntspReply.put("body",body);val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+            assertEquals("protocol",assertThrows(CheryException::class.java){client.state(http.ntsp.getString("vin"))}.kind);assertEquals(3,http.routes.size)
+        }
+        val http=Fake();http.ntspPlatform(0);val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http);val vin=http.ntsp.getString("vin")
+        http.ntspReply=JSONObject().put("code","DENIED").put("message","synthetic refusal")
+        val error=assertThrows(JetourNTSPException::class.java){client.state(vin)}
+        assertEquals("DENIED",error.code);assertEquals("synthetic refusal",error.serverMessage);assertEquals("Jetour NTSP business error",error.message)
+        http.ntspStatus=401
+        assertEquals("authentication",assertThrows(CheryException::class.java){client.state(vin)}.kind)
+        assertEquals(1,http.routes.count{it.endsWith("sdkAuth")})
+        http.ntspStatus=200;http.ntspReply=JSONObject().put("code","000000").put("body",http.ntsp.getJSONObject("state"));client.state(vin)
+        assertEquals(2,http.routes.count{it.endsWith("sdkAuth")});assertFalse(http.routes.any{it.endsWith("queryVehStatusEV")})
+    }
+    @Test fun ntspMissingConfigurationAndUnboundVinFailBeforeRead() {
+        for(profile in listOf<Any>(JSONObject.NULL,JSONObject().put("base_url","http://ntsp.example.invalid").put("brand","jetour").put("app_secret","fixture"))) {
+            val http=Fake();http.ntspPlatform(0);val config=Config(JSONObject().put("stsp",JSONObject(http.settings.toString()).put("jetour_ntsp",profile)))
+            val client=JetourSTSPClient(config,"fixture-token","stable-device",http)
+            assertEquals("invalid_input",assertThrows(CheryException::class.java){client.state(http.ntsp.getString("vin"))}.kind);assertEquals(2,http.routes.size)
+        }
+        val http=Fake();val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+        assertEquals("authentication",assertThrows(CheryException::class.java){client.state(http.ntsp.getString("vin"))}.kind);assertEquals(2,http.routes.size)
+    }
+    @Test fun ntspBusinessMessageFallbackUsesOnlyNonemptyStrings() {
+        val cases=listOf(
+            JSONObject().put("msg","actual msg refusal") to "actual msg refusal",
+            JSONObject().put("message","").put("msg",42).put("description","description refusal") to "description refusal",
+            JSONObject().put("message","preferred message").put("msg","other msg") to "preferred message",
+            JSONObject().put("message",false).put("msg","").put("description",JSONObject.NULL) to "")
+        for((fields,expected) in cases) {
+            val http=Fake();http.ntspPlatform(0);http.ntspReply=fields.put("code","DENIED")
+            val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+            val error=assertThrows(JetourNTSPException::class.java){client.state(http.ntsp.getString("vin"))}
+            assertEquals("DENIED",error.code);assertEquals(expected,error.serverMessage);assertEquals("Jetour NTSP business error",error.message)
+            assertEquals(3,http.routes.size)
+        }
     }
     @Test fun sharedJavaCryptoAndTypedStateVectors() {
         val vectors = fixture("jetour_stsp_vectors")
@@ -197,10 +285,16 @@ class JetourSTSPTest {
         val http=object:HTTPTransport {override fun request(method:String,url:String,headers:Map<String,String>,body:String?,timeoutMillis:Int):HTTPResponse {
             calls.add(headers to JSONObject(body!!));return HTTPResponse(200,"{\"status\":200,\"data\":{\"accessToken\":\"access\",\"externalToken\":{\"sdkToken\":\"sdk\"}}}")
         }}
-        val account=JetourAccountClient("stable-device",http);val phone="1"+"3800000000"
+        val account=JetourAccountClient("stable-device",http,20_000,"java");val phone="1"+"3800000000"
         account.sendSMS(phone,JSONObject().put("verified","manual"));val session=account.loginSMS(phone,"123456");account.login(phone,"synthetic-password")
         assertFalse(calls[0].first.containsKey("tenantId"));assertEquals("manual",calls[0].second.getJSONObject("slideVerifyParam").getString("verified"))
         assertEquals("jetour",calls[1].first["channelCode"]);assertEquals("stable-device",calls[1].second.getString("deviceId"));assertFalse(session.has("password"));assertEquals("sdk",session.getString("sdk_token"))
         JetourSTSPClient.fromSession(Fake().config,session,http)
+    }
+
+    @Test fun controlCredential508IsNotRetriedOrMadeUncertain() {
+        val http=Fake();http.commandMode="password";val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
+        try{client.submitControl("LVVTEST0000000001","lock",JSONObject().put("lockType","0"),"fixture-model","654321");fail()}catch(e:STSPException){assertEquals("508",e.code);assertEquals("车控密码错误",e.serverMessage)}
+        assertEquals(1,http.controls)
     }
 }

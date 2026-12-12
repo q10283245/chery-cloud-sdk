@@ -28,11 +28,12 @@ import (
 var stspDefaults []byte
 
 type stspConfig struct {
-	Base      string `json:"base_url"`
-	AppID     string `json:"app_id"`
-	Secret    string `json:"app_secret"`
-	PublicKey string `json:"public_key_base64"`
-	Brand     string `json:"brand"`
+	Base       string            `json:"base_url"`
+	AppID      string            `json:"app_id"`
+	Secret     string            `json:"app_secret"`
+	PublicKey  string            `json:"public_key_base64"`
+	Brand      string            `json:"brand"`
+	JetourNTSP *JetourNTSPConfig `json:"jetour_ntsp"`
 }
 type stspSession struct {
 	binding, userID string

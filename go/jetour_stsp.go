@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -29,7 +30,20 @@ const (
 )
 
 // JetourSTSPConfig supplies application-scoped interoperability settings, not user credentials.
-type JetourSTSPConfig struct{ BaseURL, AppID, AppSecret, PublicKeyBase64 string }
+type JetourSTSPConfig struct {
+	BaseURL, AppID, AppSecret, PublicKeyBase64 string
+	JetourNTSP                                 *JetourNTSPConfig `json:"jetour_ntsp"`
+}
+
+// JetourNTSPConfig supplies the separate NTSP vehicle-state profile.
+type JetourNTSPConfig struct {
+	BaseURL   string `json:"base_url"`
+	Brand     string `json:"brand"`
+	AppSecret string `json:"app_secret"`
+}
+
+func (JetourNTSPConfig) String() string   { return "JetourNTSPConfig([redacted])" }
+func (JetourNTSPConfig) GoString() string { return "JetourNTSPConfig([redacted])" }
 
 func (JetourSTSPConfig) String() string   { return "JetourSTSPConfig([redacted])" }
 func (JetourSTSPConfig) GoString() string { return "JetourSTSPConfig([redacted])" }
@@ -41,7 +55,7 @@ type JetourSTSPOptions struct {
 	PcodeToken string // 登录响应 pwdToken；车控请求以 pcode_token 头发送
 }
 
-// JetourSTSPClient is a separate Jetour STSP adapter. Constructors do not log in,
+// JetourSTSPClient is a Jetour STSP adapter with NTSP vehicle-state routing. Constructors do not log in,
 // send SMS, register keys or contact the service. The caller supplies an existing SDK token.
 // Operations are serialized; no POST retry or fallback to another brand is performed.
 type JetourSTSPClient struct {
@@ -68,6 +82,10 @@ func NewJetourSTSPClient(sdkToken, deviceID string, options JetourSTSPOptions) (
 	if options.Config != nil {
 		v := *options.Config
 		cfg = stspConfig{Base: v.BaseURL, AppID: v.AppID, Secret: v.AppSecret, PublicKey: v.PublicKeyBase64, Brand: "jetour"}
+		if v.JetourNTSP != nil {
+			profile := *v.JetourNTSP
+			cfg.JetourNTSP = &profile
+		}
 	}
 	u, e := url.Parse(cfg.Base)
 	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
@@ -313,20 +331,144 @@ func (c *JetourSTSPClient) vehicles(ctx context.Context) ([]map[string]any, erro
 	}
 	return result, nil
 }
-func (c *JetourSTSPClient) bound(ctx context.Context, vin string) error {
+func (c *JetourSTSPClient) boundVehicle(ctx context.Context, vin string) (map[string]any, error) {
 	if !jetourVIN(vin) {
-		return fmt.Errorf("invalid Jetour VIN")
+		return nil, fmt.Errorf("invalid Jetour VIN")
 	}
 	rows, e := c.vehicles(ctx)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	for _, row := range rows {
 		if row["vin"] == vin {
-			return nil
+			return row, nil
 		}
 	}
-	return fmt.Errorf("vehicle is not in current Jetour account list")
+	return nil, fmt.Errorf("vehicle is not in current Jetour account list")
+}
+func jetourVehiclePlatform(row map[string]any) (int, error) {
+	value := row["platform"]
+	if value == nil {
+		return 2, nil
+	}
+	var platform float64
+	switch v := value.(type) {
+	case string:
+		if v == "0" {
+			return 0, nil
+		}
+		if v == "2" {
+			return 2, nil
+		}
+		return 0, fmt.Errorf("unsupported Jetour vehicle platform")
+	case json.Number:
+		var e error
+		platform, e = strconv.ParseFloat(string(v), 64)
+		if e != nil {
+			return 0, fmt.Errorf("unsupported Jetour vehicle platform")
+		}
+	case float64:
+		platform = v
+	case float32:
+		platform = float64(v)
+	case int:
+		platform = float64(v)
+	case int64:
+		platform = float64(v)
+	default:
+		return 0, fmt.Errorf("unsupported Jetour vehicle platform")
+	}
+	if platform == 0 {
+		return 0, nil
+	}
+	if platform == 2 {
+		return 2, nil
+	}
+	return 0, fmt.Errorf("unsupported Jetour vehicle platform")
+}
+func (c *JetourSTSPClient) bound(ctx context.Context, vin string) error {
+	row, e := c.boundVehicle(ctx, vin)
+	if e != nil {
+		return e
+	}
+	platform, e := jetourVehiclePlatform(row)
+	if e != nil {
+		return e
+	}
+	if platform != 2 {
+		return fmt.Errorf("Jetour NTSP operation is not supported")
+	}
+	return nil
+}
+func (c *JetourSTSPClient) ntspState(ctx context.Context, vin string) (map[string]any, error) {
+	profile := c.cfg.JetourNTSP
+	if profile == nil {
+		return nil, fmt.Errorf("Jetour NTSP profile required")
+	}
+	u, e := url.Parse(profile.BaseURL)
+	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(profile.BaseURL, "#") || (u.Path != "" && u.Path != "/") || profile.Brand != "jetour" || !jetourCredential(profile.AppSecret, 4096) {
+		return nil, fmt.Errorf("invalid Jetour NTSP profile")
+	}
+	body := map[string]any{"vin": vin}
+	wire, e := compact(body)
+	if e != nil {
+		return nil, e
+	}
+	random := make([]byte, 16)
+	if _, e = rand.Read(random); e != nil {
+		return nil, e
+	}
+	nonce, timestamp := hex.EncodeToString(random), strconv.FormatInt(time.Now().UnixMilli(), 10)
+	signature, e := sign(body, profile.AppSecret, nonce, timestamp, profile.Brand)
+	if e != nil {
+		return nil, e
+	}
+	const path = "/asd/v1/rt/data"
+	response, e := c.http.requestLimit(ctx, "POST", strings.TrimRight(profile.BaseURL, "/")+path, map[string]string{
+		"Content-Type": "application/json; charset=utf-8", "userId": c.userID, "Authorization": c.token,
+		"x-App-Id": profile.Brand, "x-App-Sys": "Android", "x-App-Sys-Version": "33", "x-Mobile-Model": "CheryVehicleSDK",
+		"nonce": nonce, "timestamp": timestamp, "sign": signature,
+	}, wire, 1024*1024)
+	if e != nil {
+		var httpError *HTTPError
+		if errors.As(e, &httpError) && httpError.Status == http.StatusUnauthorized {
+			for i := range c.key {
+				c.key[i] = 0
+			}
+			c.key = nil
+			c.userID = ""
+		}
+		return nil, e
+	}
+	if text(response["code"]) != "000000" {
+		message := ""
+		for _, field := range []string{"message", "msg", "description"} {
+			if value, ok := response[field].(string); ok && value != "" {
+				message = value
+				break
+			}
+		}
+		return nil, &BusinessError{Code: text(response["code"]), Operation: path, ServerMessage: message}
+	}
+	var raw map[string]any
+	switch value := response["body"].(type) {
+	case string:
+		if len(value) > 1024*1024 || decode([]byte(value), &raw) != nil || raw == nil {
+			return nil, fmt.Errorf("invalid Jetour NTSP state body")
+		}
+	case map[string]any:
+		encoded, e := compact(value)
+		if e != nil || len(encoded) > 1024*1024 {
+			return nil, fmt.Errorf("invalid Jetour NTSP state body")
+		}
+		raw = value
+	default:
+		return nil, fmt.Errorf("invalid Jetour NTSP state body")
+	}
+	if raw["vin"] != vin {
+		return nil, fmt.Errorf("Jetour NTSP state VIN mismatch")
+	}
+	return raw, nil
 }
 
 var jetourStateSignals = []string{"vehStatus", "mileage", "drivMileage", "fuelLevel", "soc",
@@ -368,8 +510,20 @@ func (c *JetourSTSPClient) State(ctx context.Context, vin string, ev ...bool) (V
 	if len(ev) > 1 {
 		return VehicleState{}, fmt.Errorf("at most one EV override is allowed")
 	}
-	if e := c.bound(ctx, vin); e != nil {
-		return VehicleState{}, e
+	vehicle, scopeErr := c.boundVehicle(ctx, vin)
+	if scopeErr != nil {
+		return VehicleState{}, scopeErr
+	}
+	platform, scopeErr := jetourVehiclePlatform(vehicle)
+	if scopeErr != nil {
+		return VehicleState{}, scopeErr
+	}
+	if platform == 0 {
+		value, readErr := c.ntspState(ctx, vin)
+		if readErr != nil {
+			return VehicleState{}, readErr
+		}
+		return VehicleState{Values: value, FetchedAt: time.Now()}, nil
 	}
 	forced := len(ev) > 0
 	paths := []string{jetourSTSPState}

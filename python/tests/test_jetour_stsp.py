@@ -33,6 +33,7 @@ class Gateway:
         self.response_prefix = True
         self.wrong_vin = False
         self.command_mode = ""
+        self.last_pcode = None
         self.bad_rsa = False
         self.wrong_user = False
         self.empty_fuel_state = False  # 模拟电车：燃油端点返回空壳
@@ -70,6 +71,11 @@ class Gateway:
                 assert body['brandCode'] == 'JETOUR'
                 result = self.vehicles
             elif route == CONTROL:
+                self.last_pcode = body['pcode']
+                if self.command_mode == 'password':
+                    response = requests.Response(); response.status_code = 200
+                    response._content = JSON.dumps({'status': 'FAILED', 'errorCode': '508', 'errorMessage': '车控密码错误'}).encode()
+                    return response
                 assert body['modelCode'] == 'fixture-model'
                 if self.command_mode == 'lost':
                     raise requests.ConnectionError('synthetic interruption')
@@ -314,7 +320,7 @@ class JetourFullFlowTests(unittest.TestCase):
                 response = requests.Response(); response.status_code = 200
                 response._content = json.dumps({'status': 200, 'data': {'accessToken': 'access', 'externalToken': {'sdkToken': 'sdk'}}}).encode()
                 return response
-        account = JetourAccountClient(device_id='stable-device', http=AccountHTTP())
+        account = JetourAccountClient(device_id='stable-device', http=AccountHTTP(), profile='java')
         phone = '1' + '3800000000'
         account.send_sms(phone, slide_verify_param={'verified': 'manual-result'})
         self.assertNotIn('tenantId', calls[-1][1]['headers'])
@@ -327,3 +333,13 @@ class JetourFullFlowTests(unittest.TestCase):
         account.login(phone, 'synthetic-password')
         self.assertEqual('synthetic-password', calls[-1][1]['json']['password'])
         self.assertNotIn('password', session)
+
+    def test_control_credential_passes_through_and_508_is_not_retried(self):
+        self.gateway.command_mode = 'password'
+        with self.assertRaises(BusinessError) as rejected:
+            self.client.submit_control(self.vin,'lock',{'lockType':'0'},model_code='fixture-model',pcode='654321')
+        self.assertEqual('508',rejected.exception.code)
+        self.assertEqual('车控密码错误',rejected.exception.server_message)
+        self.assertEqual('654321',self.gateway.last_pcode)
+        self.assertEqual(1,sum(x[0]==CONTROL for x in self.gateway.calls))
+        self.assertNotIn('654321',repr(self.client))

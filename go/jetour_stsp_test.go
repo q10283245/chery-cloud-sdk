@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"reflect"
@@ -72,6 +73,10 @@ type jetourFixture struct {
 	stateByPath          map[string]map[string]any
 	routes               []string
 	headers              []http.Header
+	platform             any
+	hasPlatform          bool
+	ntspCalls            int
+	ntspMode             string
 }
 
 func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
@@ -82,9 +87,76 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 	}
 	der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
 	f := &jetourFixture{private: priv, token: "fixture-token", device: "fixture-device", config: JetourSTSPConfig{BaseURL: "https://jetour.invalid", AppID: "fixture-app", AppSecret: "fixture-secret", PublicKeyBase64: base64.StdEncoding.EncodeToString(der)}}
+	f.config.JetourNTSP = &JetourNTSPConfig{BaseURL: "https://ntsp.example.invalid", Brand: "jetour", AppSecret: "synthetic-jetour-ntsp-secret"}
 	httpDoer := jetourTestDoer(func(r *http.Request) (*http.Response, error) {
 		f.routes = append(f.routes, r.URL.Path)
 		f.headers = append(f.headers, r.Header.Clone())
+		if r.URL.Host == "ntsp.example.invalid" {
+			f.ntspCalls++
+			if r.Method != "POST" || r.URL.Path != "/asd/v1/rt/data" {
+				t.Fatal("NTSP route")
+			}
+			data, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			if decode(data, &body) != nil || len(body) != 1 || body["vin"] != "LVVTEST0000000001" {
+				t.Fatal("NTSP body must only contain VIN")
+			}
+			for name, want := range map[string]string{"userId": "user-" + f.token, "Authorization": f.token, "x-App-Id": "jetour", "x-App-Sys": "Android", "x-App-Sys-Version": "33", "x-Mobile-Model": "CheryVehicleSDK", "Content-Type": "application/json; charset=utf-8"} {
+				if r.Header.Get(name) != want {
+					t.Fatal("NTSP header", name)
+				}
+			}
+			for _, name := range []string{"Access_token", "tenantId", "channelCode", "channel_code", "X-BIZ-BRAND"} {
+				if r.Header.Get(name) != "" {
+					t.Fatal("STSP header on NTSP", name)
+				}
+			}
+			signature, err := sign(body, f.config.JetourNTSP.AppSecret, r.Header.Get("nonce"), r.Header.Get("timestamp"), "jetour")
+			if err != nil || signature != r.Header.Get("sign") || len(r.Header.Get("nonce")) != 32 {
+				t.Fatal("NTSP signature")
+			}
+			if f.ntspMode == "401" {
+				return response(401, `{}`), nil
+			}
+			if f.ntspMode == "business" {
+				return response(200, `{"code":"401999","msg":"synthetic refusal","body":{}}`), nil
+			}
+			if f.ntspMode == "business-message" {
+				return response(200, `{"code":"401999","message":"message refusal","msg":"","description":"description refusal"}`), nil
+			}
+			if f.ntspMode == "business-priority" {
+				return response(200, `{"code":"401999","message":"message refusal","msg":"msg refusal","description":"description refusal"}`), nil
+			}
+			if f.ntspMode == "business-msg" {
+				return response(200, `{"code":"401999","message":false,"msg":"msg refusal"}`), nil
+			}
+			if f.ntspMode == "business-description" {
+				return response(200, `{"code":"401999","message":"","msg":44,"description":"description refusal"}`), nil
+			}
+			if f.ntspMode == "oversize-envelope" {
+				encoded, _ := json.Marshal(map[string]any{"code": "000000", "body": map[string]any{"vin": body["vin"]}, "padding": strings.Repeat("车", 1024*1024/3+1)})
+				return response(200, string(encoded)), nil
+			}
+			var value any = map[string]any{"vin": body["vin"], "doorLock": "0", "frontLeftDoor": "1", "onlineState": "1"}
+			switch f.ntspMode {
+			case "string":
+				value = `{"vin":"LVVTEST0000000001","doorLock":"0","frontLeftDoor":"1","onlineState":"1"}`
+			case "wrong-vin":
+				value = map[string]any{"vin": "LVVTEST0000000002"}
+			case "null":
+				value = nil
+			case "array":
+				value = []any{}
+			case "string-array":
+				value = `[]`
+			case "malformed":
+				value = `{`
+			case "oversize":
+				value = strings.Repeat("x", 1024*1024+1)
+			}
+			encoded, _ := json.Marshal(map[string]any{"code": "000000", "body": value})
+			return response(200, string(encoded)), nil
+		}
 		if r.Method != "POST" || r.URL.Host != "jetour.invalid" {
 			t.Fatal("unexpected route")
 		}
@@ -139,6 +211,9 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 				t.Fatal("list body")
 			}
 			value = map[string]any{"bindDtos": []any{map[string]any{"vin": "LVVTEST0000000001", "modelCode": "bound"}}, "grantDtos": []any{map[string]any{"vin": "LVVTEST0000000001", "modelCode": "grant", "nickname": "shared-only"}, map[string]any{"vin": "LVVTEST0000000002"}}}
+			if f.hasPlatform {
+				value["bindDtos"].([]any)[0].(map[string]any)["platform"] = f.platform
+			}
 			if f.mode == "duplicate" {
 				value["bindDtos"] = []any{map[string]any{"vin": "LVVTEST0000000001"}, map[string]any{"vin": "LVVTEST0000000001"}}
 			}
@@ -154,6 +229,12 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 			}
 		case jetourSTSPControl:
 			f.controls++
+			if f.mode == "control-password" {
+				if body["pcode"] != "654321" {
+					t.Fatal("control credential not forwarded")
+				}
+				return response(200, `{"status":"FAILED","errorCode":"508","errorMessage":"车控密码错误"}`), nil
+			}
 			if f.mode == "lost" {
 				return nil, fmt.Errorf("synthetic transport interruption")
 			}
@@ -364,7 +445,7 @@ func TestJetourAccountHeadersAndSession(t *testing.T) {
 		}
 		return response(200, `{"status":200,"data":{"accessToken":"access","externalToken":{"sdkToken":"sdk"}}}`), nil
 	})
-	account, e := NewJetourAccountClient("stable-device", JetourAccountOptions{HTTP: transport})
+	account, e := NewJetourAccountClient("stable-device", JetourAccountOptions{HTTP: transport, Profile: "java"})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -382,5 +463,15 @@ func TestJetourAccountHeadersAndSession(t *testing.T) {
 	raw, _ := json.Marshal(session)
 	if strings.Contains(string(raw), "password") || !strings.Contains(string(raw), "sdk_token") {
 		t.Fatal("session export")
+	}
+}
+
+func TestJetourControlCredential508RemainsBusinessError(t *testing.T) {
+	c, f := newJetourFixture(t)
+	f.mode = "control-password"
+	_, e := c.SubmitControl(context.Background(), "LVVTEST0000000001", "lock", map[string]any{"lockType": "0"}, "fixture-model", "654321", nil)
+	var rejected *BusinessError
+	if !errors.As(e, &rejected) || rejected.Code != "508" || rejected.ServerMessage != "车控密码错误" || f.controls != 1 {
+		t.Fatal("508 must preserve message without retry", e)
 	}
 }

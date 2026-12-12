@@ -1,10 +1,17 @@
 import { systemDateTime } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
 import { STSPFeatures } from './STSPFeatures';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { ProtocolCrypto as C, JsonObject, CheryError, HTTPTransport, NativeHTTPTransport, CommandTicket, CommandResult, str, object } from './Protocol';
 import { StspConfig, StspCrypto } from './STSP';
 
-/** Jetour STSP profile with normal account login, reads and explicit controls. */
+/** A business rejection from the separate Jetour NTSP service. */
+export class JetourNTSPError extends CheryError {
+  serverMessage: string;
+  constructor(code: string, serverMessage: string) { super('business', code); this.serverMessage = serverMessage; }
+}
+
+/** Jetour account adapter with platform-dispatched reads and STSP controls. */
 export class JetourSTSPClient {
   private config: StspConfig;
   private sdkToken: string;
@@ -33,6 +40,7 @@ export class JetourSTSPClient {
     });
   }
   private static PERMISSIONS: string = '/app-vehicle/v1/appVehicle/getVehFuns';
+  private static NTSP_STATE: string = '/asd/v1/rt/data';
 
   constructor(config: StspConfig, sdkToken: string, deviceId: string,
     transport: HTTPTransport = new NativeHTTPTransport(), timeout: number = 20000, pcodeToken: string = '') {
@@ -113,7 +121,7 @@ export class JetourSTSPClient {
     return new JetourSTSPClient(config, session['sdk_token'] as string, session['device_id'] as string, transport, timeout, pwd);
   }
   private async readVehicle(path: string, vin: string, extra: JsonObject = {}, timeout: number = this.timeout): Promise<JsonObject> {
-    await this.requireVehicle(vin);
+    await this.requireSTSPVehicle(vin);
     const body: JsonObject = { 'userId': this.auth['userId'], 'vin': vin };
     Object.keys(extra).forEach((key: string) => { body[key] = extra[key]; });
     const result = await this.request(path, body, str(this.auth['aesKey']), undefined, timeout);
@@ -134,7 +142,7 @@ export class JetourSTSPClient {
     if (!/^[\x21-\x7e]{1,128}$/.test(modelCode) || typeof pcode !== 'string' || pcode.length > 256 || !/^[\x21-\x7e]{1,128}$/.test(action)) { throw new CheryError('invalidInput'); }
     const copy = StspCrypto.validateCommand(command); if (JSON.stringify(copy).length > 16384) { throw new CheryError('invalidInput'); }
     this.begin(); try {
-      await this.requireVehicle(vin);
+      await this.requireSTSPVehicle(vin);
       const pending = new CommandTicket(vin, '', 'jetour:' + action, false, 2); let sent = false;
       const mark = (): void => { if (beforeSubmit !== undefined) { beforeSubmit(new CommandTicket(vin, '', 'jetour:' + action, false, 2)); } sent = true; };
       try {
@@ -146,6 +154,7 @@ export class JetourSTSPClient {
     } finally { this.active = false; }
   }
   private async receipt(ticket: CommandTicket, timeout: number = this.timeout): Promise<CommandResult> {
+    if (ticket.platform === 0) { throw new CheryError('unsupported', 'jetourNTSPControlUnsupported'); }
     if (ticket.platform !== 2 || !ticket.action.startsWith('jetour:') || !/^[\x21-\x7e]{1,256}$/.test(ticket.seq) || ticket.seq === '0') { throw new CheryError('invalidInput'); }
     const result = await this.readVehicle(JetourSTSPClient.RESULT, ticket.vin, { 'sendId': ticket.seq }, timeout);
     if (result['sendId'] !== ticket.seq || typeof result['status'] !== 'string' || !str(result['status'])) { throw new CheryError('protocol'); }
@@ -220,15 +229,56 @@ export class JetourSTSPClient {
   async vehicles(): Promise<JsonObject[]> {
     this.begin(); try { return await this.loadVehicles(); } finally { this.active = false; }
   }
-  private async requireVehicle(vin: string): Promise<void> {
+  private async requireVehicle(vin: string): Promise<JsonObject> {
     JetourSTSPClient.vin(vin);
     const rows = await this.loadVehicles();
-    if (!rows.some((row: JsonObject) => row['vin'] === vin)) { throw new CheryError('authentication', 'vehicleNotAuthorized'); }
+    for (let i = 0; i < rows.length; i++) { if (rows[i]['vin'] === vin) { return rows[i]; } }
+    throw new CheryError('authentication', 'vehicleNotAuthorized');
+  }
+  private static platform(vehicle: JsonObject): number {
+    const platform = vehicle['platform'];
+    if (platform === 0 || platform === '0') { return 0; }
+    if (platform === 2 || platform === '2' || platform === undefined || platform === null) { return 2; }
+    throw new CheryError('unsupported', 'jetourPlatformUnsupported');
+  }
+  private async requireSTSPVehicle(vin: string): Promise<void> {
+    if (JetourSTSPClient.platform(await this.requireVehicle(vin)) !== 2) { throw new CheryError('unsupported', 'jetourNTSPControlUnsupported'); }
+  }
+  private async ntspState(vin: string): Promise<JsonObject> {
+    const profile = this.config.jetour_ntsp;
+    if (profile === undefined) { throw new CheryError('unsupported', 'jetourNTSPConfigurationRequired'); }
+    profile.validate();
+    const body: JsonObject = { 'vin': vin }; const timestamp = Date.now().toString();
+    const nonce = util.generateRandomUUID(true).replace(/-/g, '');
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', 'userId': str(this.auth['userId']),
+      'Authorization': this.sdkToken, 'x-App-Id': profile.brand, 'x-App-Sys': 'Android', 'x-App-Sys-Version': '33',
+      'x-Mobile-Model': 'CheryVehicleSDK', 'timestamp': timestamp, 'nonce': nonce,
+      'sign': await C.sign(body, profile.app_secret, nonce, timestamp, profile.brand) };
+    const response = await this.transport.request('POST', profile.base_url.replace(/\/+$/, '') + JetourSTSPClient.NTSP_STATE,
+      headers, JSON.stringify(body), this.timeout);
+    if (response.status !== 200) { throw new CheryError(response.status === 401 ? 'authentication' : 'http', response.status.toString()); }
+    if (C.bytes(response.body).length > 1024 * 1024) { throw new CheryError('protocol'); }
+    let value: JsonObject;
+    try { value = object(JSON.parse(response.body) as Object); } catch (_) { throw new CheryError('protocol'); }
+    if (value['code'] !== '000000') {
+      const fields: string[] = ['message', 'msg', 'description']; let serverMessage = '';
+      for (let i = 0; i < fields.length; i++) {
+        const field = value[fields[i]];
+        if (typeof field === 'string' && field.length > 0) { serverMessage = field; break; }
+      }
+      throw new JetourNTSPError(str(value['code']), serverMessage);
+    }
+    let state: JsonObject;
+    try { state = typeof value['body'] === 'string' ? object(JSON.parse(value['body'] as string) as Object) : object(value['body']); }
+    catch (_) { throw new CheryError('protocol'); }
+    if (state['vin'] !== vin) { throw new CheryError('protocol'); }
+    return state;
   }
   /** ev: undefined=auto (fuel first, EV fallback, cached per VIN), true=EV, false=fuel. */
   async state(vin: string, ev?: boolean): Promise<JsonObject> {
     this.begin(); try {
-      await this.requireVehicle(vin);
+      const vehicle = await this.requireVehicle(vin);
+      if (JetourSTSPClient.platform(vehicle) === 0) { return await this.ntspState(vin); }
       const paths: string[] = ev === true ? [JetourSTSPClient.STATE_EV]
         : ev === false ? [JetourSTSPClient.STATE]
         : this.statePaths.has(vin) ? [this.statePaths.get(vin)!, this.statePaths.get(vin) === JetourSTSPClient.STATE ? JetourSTSPClient.STATE_EV : JetourSTSPClient.STATE]
@@ -251,7 +301,7 @@ export class JetourSTSPClient {
   }
   async permissions(vin: string): Promise<JsonObject> {
     this.begin(); try {
-      await this.requireVehicle(vin);
+      await this.requireSTSPVehicle(vin);
       const raw = await this.request(JetourSTSPClient.PERMISSIONS, { 'userId': this.auth['userId'], 'vin': vin }, str(this.auth['aesKey']));
       this.checkReturnedUser(raw);
       if (raw['vin'] !== undefined && raw['vin'] !== vin) { throw new CheryError('protocol'); }
