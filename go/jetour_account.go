@@ -15,6 +15,7 @@ type JetourSession struct {
 	DeviceID    string `json:"device_id"`
 	AccessToken string `json:"access_token"`
 	SDKToken    string `json:"sdk_token"`
+	PcodeToken  string `json:"pwd_token,omitempty"` // 登录响应 pwdToken，车控 pcode_token 头
 }
 
 func (JetourSession) String() string   { return "JetourSession([redacted])" }
@@ -86,7 +87,11 @@ func (c *JetourAccountClient) loginSession(response map[string]any) (JetourSessi
 	if !jetourCredential(access, 8192) || !jetourCredential(sdk, 8192) {
 		return JetourSession{}, fmt.Errorf("Jetour login missing tokens")
 	}
-	return JetourSession{Version: 1, Provider: "jetour", DeviceID: c.deviceID, AccessToken: access, SDKToken: sdk}, nil
+	pwd := text(data["pwdToken"])
+	if pwd == "" { pwd = text(data["pcodeToken"]) }
+	if pwd == "" { pwd = text(external["pwdToken"]) }
+	if pwd != "" && !jetourCredential(pwd, 4096) { pwd = "" }
+	return JetourSession{Version: 1, Provider: "jetour", DeviceID: c.deviceID, AccessToken: access, SDKToken: sdk, PcodeToken: pwd}, nil
 }
 func (c *JetourAccountClient) Login(ctx context.Context, phone, password string) (JetourSession, error) {
 	if !jetourPhone(phone) || password == "" || len(password) > 4096 {
@@ -112,5 +117,6 @@ func NewJetourSTSPFromSession(session JetourSession, options JetourSTSPOptions) 
 	if session.Version != 1 || session.Provider != "jetour" {
 		return nil, fmt.Errorf("invalid Jetour session")
 	}
+	if session.PcodeToken != "" && options.PcodeToken == "" { options.PcodeToken = session.PcodeToken }
 	return NewJetourSTSPClient(session.SDKToken, session.DeviceID, options)
 }

@@ -3,6 +3,7 @@ import base64
 import copy
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -21,13 +22,31 @@ from .stsp import aes, compact, derived_key, envelope, rsa_response
 
 AUTH = '/app-vehicle/v1/appKey/sdkAuth'
 VEHICLES = '/app-btkey/v1/btKey/queryBindList'
-STATE = '/app-vehicle/v2/appVehicle/queryVehStatusEV'
+# 实测：EV 端点对燃油车（如 X90 PLUS）返回全 null；官方 App 使用 queryVehStatus。
+STATE = '/app-vehicle/v2/appVehicle/queryVehStatus'
+STATE_EV = '/app-vehicle/v2/appVehicle/queryVehStatusEV'
 PERMISSIONS = '/app-vehicle/v1/appVehicle/getVehFuns'
 SCENES = '/app-vehicle/v1/appVehicle/getSceneControlTask'
 CONTROL = '/app-vehicle/v1/appVehicle/remoteControl'
 RESULT = '/app-vehicle/v1/appVehicle/remote/result'
 _ROUTES = frozenset((AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT))
 _RESPONSE_PREFIX = '/jetour.mychery.com:86'
+# 服务端对“错误类型”的车况接口返回空壳：只有 vin/isSupplement/isAuth，
+# 其余字段全为 null。用这些字段判断响应是否含真实车况数据。
+_STATE_SIGNALS = frozenset(('vehStatus', 'mileage', 'drivMileage', 'fuelLevel',
+                            'soc', 'batteryCapacity', 'electricEnduranceMileage', 'electricitySurplus',
+                            'lfbfDoor', 'rhbfDoor', 'lrbfDoor', 'rrbfDoor', 'doorLock',
+                            'lockParameter', 'fortification', 'airCondSwitch', 'batteryVoltage'))
+
+
+def state_has_data(payload):
+    """响应是否含真实车况字段（用于 EV/燃油接口自动选择与回退）。
+    只给服务端 raw 响应使用；归一化后 doorLock 等会带 0xFFFF 哨兵，不可再据此判断。"""
+    return isinstance(payload, dict) and any(
+        ((isinstance(payload.get(key), str) and payload[key] not in ('', '0xFFFF')) or
+         type(payload.get(key)) in (bool, int) or
+         (type(payload.get(key)) is float and math.isfinite(payload[key])))
+        for key in _STATE_SIGNALS)
 
 
 def _text(value, name, maximum=8192):
@@ -64,7 +83,14 @@ def normalize_jetour_stsp_state(raw):
     if 'doorLock' in raw:
         out['stspRawDoorLock'] = copy.deepcopy(raw['doorLock'])
     lock = raw.get('lockParameter')
-    out['doorLock'] = '0' if lock is True else '1' if lock is False else '0xFFFF'
+    if type(lock) is bool:
+        out['doorLock'] = '0' if lock else '1'
+    elif 'fortification' in raw and str(raw['fortification']) in ('0', '1'):
+        # 非 EV 车况用 fortification（与设防指令 Fortification 同语义：0=锁止，1=解锁）
+        out['stspRawFortification'] = raw['fortification']
+        out['doorLock'] = '0' if str(raw['fortification']) == '0' else '1'
+    else:
+        out['doorLock'] = '0xFFFF'
     for source, target in [('lfbfDoor', 'frontLeftDoor'), ('rhbfDoor', 'frontRightDoor'),
                            ('lrbfDoor', 'backLeftDoor'), ('rrbfDoor', 'backRightDoor')]:
         value = raw.get(source)
@@ -72,7 +98,8 @@ def normalize_jetour_stsp_state(raw):
     if 'trunkDoor' in raw:
         out['stspRawTrunkDoor'] = copy.deepcopy(raw['trunkDoor'])
         trunk = raw['trunkDoor']
-        out['trunkDoor'] = {'1': '1', '2': '0'}.get(str(trunk), '0xFFFF') if type(trunk) in (str, int) else '0xFFFF'
+        enum = str(int(trunk)) if type(trunk) in (int, float) and trunk in (0, 1, 2) else trunk
+        out['trunkDoor'] = {'0': '0', '1': '1', '2': '0'}.get(enum, '0xFFFF') if isinstance(enum, str) else '0xFFFF'
     for source, target in [('soc', 'electricitySurplus'), ('electricEnduranceMileage', 'electricitymileage'),
                            ('latitude', 'lat'), ('longitude', 'lon')]:
         if source in raw:
@@ -88,7 +115,8 @@ class JetourSTSPClient:
     The default profile follows the supplied Java implementation, not the historical iOS appId.
     Construction/update do not perform HTTP. Requests use fixed routes and single attempts.
     """
-    def __init__(self, *, sdk_token, device_id, config=None, http=None, timeout=20):
+    def __init__(self, *, sdk_token, device_id, config=None, http=None, timeout=20,
+                 pcode_token=None):
         defaults = json.loads(files('chery_vehicle_sdk').joinpath('stsp_defaults.json').read_text()) if config is None else config
         self._config = copy.deepcopy(defaults)
         if not isinstance(self._config, dict):
@@ -106,7 +134,11 @@ class JetourSTSPClient:
         self._lock = threading.RLock()
         self._sdk_token = _text(sdk_token, 'SDK token')
         self._device_id = _text(device_id, 'device ID', 256)
+        # 车控凭证（登录响应 pwdToken / BFG JWT）。服务端用 pcode_token 请求头校验，
+        # 仅填 body 的 pcode 会返回 508「车控密码错误」。
+        self._pcode_token = _text(pcode_token, 'control credential', 4096) if pcode_token else None
         self._auth = None
+        self._state_paths = {}  # vin -> selected state path, cached after auto-detection
         self.timeout = timeout
         self.http = http if http is not None else requests.Session()
         if http is None:
@@ -114,16 +146,26 @@ class JetourSTSPClient:
     def __repr__(self):
         return 'JetourSTSPClient([redacted])'
 
+    def set_control_credential(self, pcode_token):
+        """设置登录响应里的 pwdToken（BFG JWT），车控请求会带上 pcode_token 头。"""
+        value = None if pcode_token is None or pcode_token == '' else _text(pcode_token, 'control credential', 4096)
+        with self._lock:
+            self._pcode_token = value
+
     def update_credentials(self, *, sdk_token, device_id):
         token = _text(sdk_token, 'SDK token')
         device = _text(device_id, 'device ID', 256)
         with self._lock:
+            if (token, device) != (self._sdk_token, self._device_id):
+                self._pcode_token = None
             self._sdk_token, self._device_id = token, device
             self._auth = None
+            self._state_paths.clear()
 
     def close(self):
         with self._lock:
             self._auth = None
+            self._state_paths.clear()
             self.http.close()
 
     def __enter__(self):
@@ -133,7 +175,7 @@ class JetourSTSPClient:
         self.close()
 
     def _request(self, path, body, *, key=None, before_send=None, timeout=None):
-        if path not in _ROUTES or (path in (CONTROL, RESULT, SCENES) and key is None):
+        if (path not in _ROUTES and path != STATE_EV) or (path in (CONTROL, RESULT, SCENES) and key is None):
             raise ValueError('Unsupported Jetour route or missing authenticated session')
         plain = compact(body).encode('utf-8')
         encrypted = self._key.encrypt(plain, padding.PKCS1v15()) if key is None else aes(plain, key, True)
@@ -141,6 +183,8 @@ class JetourSTSPClient:
         headers = {'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'okhttp/4.12.0',
                    'Access_token': self._sdk_token, 'tenantId': 'jetour', 'channelCode': 'jetour',
                    'channel_code': 'jetour', 'X-BIZ-BRAND': 'jetour'}
+        if path == CONTROL and self._pcode_token:
+            headers['pcode_token'] = self._pcode_token
         if path == CONTROL and before_send is not None:
             before_send()
         try:
@@ -238,12 +282,44 @@ class JetourSTSPClient:
             auth = self._ensure_auth()
             result = self._request(path, {'userId': auth['userId'], 'vin': vin}, key=auth['key'])
             self._check_returned_user(result)
-            if (path == STATE and result.get('vin') != vin) or ('vin' in result and result['vin'] != vin):
+            # 非 EV 车况响应不带 vin 字段；只在服务端明确返回 vin 时核对。
+            if 'vin' in result and result['vin'] != vin:
                 raise ProtocolError('Jetour response VIN mismatch')
             return normalize_jetour_stsp_state(result) if path == STATE else result
 
-    def state(self, vin):
-        return self._bound_read(STATE, vin)
+    def state(self, vin, ev=None):
+        """车况。ev=None 自动选择（先燃油/通用端点，空壳则回退 EV，按 VIN 缓存）；
+        ev=True/False 强制使用 EV/燃油端点。"""
+        with self._lock:
+            vin = _vin(vin)
+            if not any(row['vin'] == vin for row in self.vehicles()):
+                raise AuthenticationError('Vehicle not in current Jetour account list')
+            auth = self._ensure_auth()
+            if ev is not None and type(ev) is not bool:
+                raise ValueError('ev must be a boolean or None')
+            cached = self._state_paths.get(vin) if ev is None else None
+            if ev is True:
+                paths = (STATE_EV,)
+            elif ev is False:
+                paths = (STATE,)
+            elif cached is not None:
+                paths = (cached, STATE if cached == STATE_EV else STATE_EV)
+            else:
+                paths = (STATE, STATE_EV)
+            empty = None
+            for index, path in enumerate(paths):
+                result = self._request(path, {'userId': auth['userId'], 'vin': vin}, key=auth['key'])
+                self._check_returned_user(result)
+                if 'vin' in result and result['vin'] != vin:
+                    raise ProtocolError('Jetour response VIN mismatch')
+                if ev is None and not state_has_data(result):
+                    self._state_paths.pop(vin, None)
+                    empty = result
+                    continue
+                if ev is None:
+                    self._state_paths[vin] = path
+                return normalize_jetour_stsp_state(result)
+            return normalize_jetour_stsp_state(empty if empty is not None else result)
 
     def permissions(self, vin):
         return self._bound_read(PERMISSIONS, vin)

@@ -24,6 +24,10 @@ func JetourVehicleState(raw map[string]any) map[string]any {
 		} else {
 			out["doorLock"] = "1"
 		}
+	} else if fort := jetourNumericEnum(raw["fortification"]); fort == "0" || fort == "1" {
+		// 非 EV 车况用 fortification（与设防指令同语义：0=锁止，1=解锁）
+		out["stspRawFortification"] = raw["fortification"]
+		out["doorLock"] = fort
 	}
 	for source, target := range map[string]string{"lfbfDoor": "frontLeftDoor", "rhbfDoor": "frontRightDoor", "lrbfDoor": "backLeftDoor", "rrbfDoor": "backRightDoor"} {
 		out[target] = "0xFFFF"
@@ -37,6 +41,8 @@ func JetourVehicleState(raw map[string]any) map[string]any {
 		out["stspRawTrunkDoor"] = value
 		out["trunkDoor"] = "0xFFFF"
 		switch jetourNumericEnum(value) {
+		case "0":
+			out["trunkDoor"] = "0"
 		case "1":
 			out["trunkDoor"] = "1"
 		case "2":

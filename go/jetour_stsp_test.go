@@ -69,6 +69,9 @@ type jetourFixture struct {
 	controls             int
 	receipt              string
 	lastAuth             map[string]any
+	stateByPath          map[string]map[string]any
+	routes               []string
+	headers              []http.Header
 }
 
 func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
@@ -80,6 +83,8 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 	der, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
 	f := &jetourFixture{private: priv, token: "fixture-token", device: "fixture-device", config: JetourSTSPConfig{BaseURL: "https://jetour.invalid", AppID: "fixture-app", AppSecret: "fixture-secret", PublicKeyBase64: base64.StdEncoding.EncodeToString(der)}}
 	httpDoer := jetourTestDoer(func(r *http.Request) (*http.Response, error) {
+		f.routes = append(f.routes, r.URL.Path)
+		f.headers = append(f.headers, r.Header.Clone())
 		if r.Method != "POST" || r.URL.Host != "jetour.invalid" {
 			t.Fatal("unexpected route")
 		}
@@ -137,13 +142,16 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 			if f.mode == "duplicate" {
 				value["bindDtos"] = []any{map[string]any{"vin": "LVVTEST0000000001"}, map[string]any{"vin": "LVVTEST0000000001"}}
 			}
-		case jetourSTSPState:
+		case jetourSTSPState, jetourSTSPStateEV:
 			f.states++
 			vin := body["vin"]
 			if f.mode == "wrong-vin" {
 				vin = "LVVTEST0000000003"
 			}
 			value = map[string]any{"vin": vin, "lockParameter": true, "unlockStatus": "1", "soc": nil, "trunkDoor": "2"}
+			if replacement, ok := f.stateByPath[r.URL.Path]; ok {
+				value = replacement
+			}
 		case jetourSTSPControl:
 			f.controls++
 			if f.mode == "lost" {

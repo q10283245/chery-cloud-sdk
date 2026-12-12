@@ -6,12 +6,28 @@ v0.17.0 在六端补齐所提供 `StspClient.java`、`Crypto.java` 中的账号�
 
 1. 宿主生成并稳定保存自己的设备 ID，传给 `JetourAccountClient`。不要使用示例固定 UUID，也不要每次请求重新生成。
 2. 显式密码登录；或先发一条短信，用户输入验证码后短信登录。若服务端要求人工验证，传入用户完成验证所得的 `slideVerifyParam`，不会自动解题或绕过验证。
-3. 登录返回会话：`version: 1`、`provider: "jetour"`、`device_id`、`access_token`、`sdk_token`。由宿主加密保存，不要记录到日志。密码、验证码与派生 AES 材料不包含在会话里。
+3. 登录返回会话：`version: 1`、`provider: "jetour"`、`device_id`、`access_token`、`sdk_token`，以及服务端提供时的可选 `pwd_token`。由宿主加密保存，不要记录到日志。密码、验证码与派生 AES 材料不包含在会话里。
 4. 从会话构造 STSP 客户端；也可继续传入已有 SDK token 与相同设备 ID。App 业务 access token 不能替代 SDK token。
 5. 首次查询建立 SDK 会话，合并 `bindDtos`、`grantDtos`。同组重复 VIN 报错；两组同车优先保留绑定行，仅合并来源标记。来源标记不代表某个控制已获授权。
 6. 选择当前账号列表内的车辆，读取状态、权限和场景；按本车配置提交控制，再用返回票据查询原回执。
 
-构造与会话恢复本身不联网。token 或设备 ID 更新后清除旧派生会话。Java 未提供独立刷新令牌接口，过期后由宿主重新登录，不猜测刷新路径。
+构造与会话恢复本身不联网。token 或设备 ID 更新后清除旧派生会话、车况接口缓存和旧车控令牌；重新登录后应使用完整新会话构造客户端，或显式设置新车控凭证。重复设置同一 token 和设备 ID 不会清除车控凭证。Java 未提供独立刷新令牌接口，过期后由宿主重新登录，不猜测刷新路径。
+
+## 车况接口选择
+
+`state` 默认先查询通用 `queryVehStatus`，没有有效车况值时再查询 `queryVehStatusEV`。只有车型、上传时间、位置或空容器不算有效车况；里程 0、电量 0、布尔锁状态 false 则是有效值。每次调用最多各查询两个接口一次。已选接口会按 VIN 缓存；以后返回空壳时重新检查另一个接口。两边都空时不缓存，返回本次空数据并保留未知状态，不虚构实时数据。
+
+各端可强制选择端点：Python `state(vin, ev=True/False)`、Go `State(ctx, vin, true/false)`、Swift `state(vin: vin, ev: true/false)`、Kotlin `state(vin, true/false)`、PHP `state($vin, true/false)`、ArkTS `state(vin, true/false)`。省略参数使用自动模式；强制选择不会改变自动模式缓存。
+
+回退只用于成功但缺少车况的响应。HTTP、鉴权、业务错误以及响应 VIN 不匹配直接报错，不用另一个端点掩盖错误。响应允许省略 VIN；明确返回的 VIN 必须匹配当前车辆，null 也不是有效 VIN。
+
+## 车控令牌
+
+账号响应的 `pwdToken`、`pcodeToken` 或 `externalToken.pwdToken` 会保存为会话的可选 `pwd_token`，`fromSession` 自动恢复。令牌仅在 STSP 控制提交时通过 `pcode_token` 请求头发送；鉴权、车况和列表查询不携带它。该字段不同于 SDK token，也不能用原始车控密码直接代替。
+
+已有客户端可显式调用 Python `set_control_credential`、Go `SetControlCredential`、其他端 `setControlCredential`。清空时 Python 传 `None` 或空字符串，PHP 传 `null`，其余端传空字符串。更换账号、token 或设备后旧令牌会被清除，需要重新恢复或设置本次登录对应的令牌。
+
+服务端是否提供可用令牌、车辆是否接受某个指令，仍以正常鉴权及原指令回执为准。此处没有新增密码猜测、自动领取钥匙或指令重发。
 
 ## 六端 API
 
@@ -115,7 +131,8 @@ const receipt = await client.waitForCommand(ticket);
 | 短信登录 | `https://uaa-consumer.jetour.com.cn/api/v1/uaa/mobile/mobile-code-login` |
 | SDK 会话 | `/app-vehicle/v1/appKey/sdkAuth` |
 | 本人及分享车辆 | `/app-btkey/v1/btKey/queryBindList` |
-| 车况 | `/app-vehicle/v2/appVehicle/queryVehStatusEV` |
+| 通用车况 | `/app-vehicle/v2/appVehicle/queryVehStatus` |
+| EV 车况 | `/app-vehicle/v2/appVehicle/queryVehStatusEV` |
 | 功能权限 | `/app-vehicle/v1/appVehicle/getVehFuns` |
 | 场景查询 | `/app-vehicle/v1/appVehicle/getSceneControlTask` |
 | 控制提交 | `/app-vehicle/v1/appVehicle/remoteControl` |

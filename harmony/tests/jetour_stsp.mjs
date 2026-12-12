@@ -55,6 +55,10 @@ try {
   }
   scenarios++;
   const beforeState = JSON.stringify(vector.state.input);
+  for (const row of vector.normalizationCases) {
+    const value=normalizeJetourSTSPState(row.input);
+    for(const [key,expected] of Object.entries(row.expected))assert.deepEqual(value[key],expected,row.name+' '+key);
+  }
   const normalized = normalizeJetourSTSPState(vector.state.input);
   for (const [key, value] of Object.entries(vector.state.expected)) assert.deepEqual(normalized[key], value, key);
   assert.equal(JSON.stringify(vector.state.input), beforeState);
@@ -74,7 +78,8 @@ try {
   const vin = vector.vehicles.expectedVINs[0];
   const AUTH = '/app-vehicle/v1/appKey/sdkAuth';
   const LIST = '/app-btkey/v1/btKey/queryBindList';
-  const STATE = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
+  const STATE = '/app-vehicle/v2/appVehicle/queryVehStatus';
+  const STATE_EV = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
   const CONTROL = '/app-vehicle/v1/appVehicle/remoteControl';
   const RESULT = '/app-vehicle/v1/appVehicle/remote/result';
   const SCENES = '/app-vehicle/v1/appVehicle/getSceneControlTask';
@@ -127,7 +132,7 @@ try {
         if (route === LIST) { assert.equal(input.brandCode, 'JETOUR'); return response(this.list, route, token); }
         assert.equal(input.vin, vin);
         let value;
-        if (route === STATE) value = { ...vector.state.input, vin: this.wrongVin ? vector.vehicles.expectedVINs[1] : vin };
+        if (route === STATE || route === STATE_EV) value = this.stateByPath?.[route] ?? { ...vector.state.input, vin: this.wrongVin ? vector.vehicles.expectedVINs[1] : vin };
         else if (route === CONTROL) {
           this.controls++; assert.equal(input.modelCode,'fixture-model');
           if (this.commandMode === 'lost') throw new Error('synthetic interruption');
@@ -144,6 +149,27 @@ try {
       }
     };
   }
+  for(const row of vector.stateRoutingCases){
+    const routeServer=server();const routeClient=new JetourSTSPClient(config,'token-one','fixture-device',routeServer);
+    for(const step of row.steps){
+      routeServer.stateByPath={[STATE]:step.general,[STATE_EV]:step.ev};
+      const before=routeServer.calls.length;const value=await routeClient.state(vin);
+      const actual=routeServer.calls.slice(before).filter(call=>call.route===STATE||call.route===STATE_EV).map(call=>call.route===STATE?'general':'ev');
+      assert.deepEqual(actual,step.expectedPaths,row.name+' routes');
+      for(const [key,expected]of Object.entries(step.expected))assert.deepEqual(value[key],expected,row.name+' '+key);
+    }
+    scenarios++;
+  }
+  const credentialServer=server();
+  const credentialClient=JetourSTSPClient.fromSession(config,{version:1,provider:'jetour',sdk_token:'token-one',device_id:'fixture-device',pwd_token:'synthetic-control-A'},credentialServer);
+  await credentialClient.state(vin);assert(credentialServer.calls.every(call=>!('pcode_token'in call.headers)));
+  const submitCredential=async expected=>{await credentialClient.submitControl(vin,'lock',{lockType:'0'},'fixture-model');assert.equal(credentialServer.calls.at(-1).headers.pcode_token,expected)};
+  await submitCredential('synthetic-control-A');
+  credentialClient.updateCredentials('token-one','fixture-device');await submitCredential('synthetic-control-A');
+  credentialClient.updateCredentials('token-two','fixture-device');await submitCredential(undefined);
+  credentialClient.setControlCredential('synthetic-control-B');credentialClient.setControlCredential('');await submitCredential(undefined);
+  credentialClient.setControlCredential('synthetic-control-B');credentialClient.updateCredentials('token-two','fixture-device-2');credentialServer.device='fixture-device-2';await submitCredential(undefined);
+  scenarios++;
   const fake = server(); const client = new JetourSTSPClient(config, 'token-one', 'fixture-device', fake);
   config.base_url = 'https://mutated.invalid'; config.brand = 'mutated';
   assert.equal(await client.authenticate(), 'fixture-user-token-one');

@@ -36,7 +36,9 @@ export class JetourAccountClient {
   private session(response: JsonObject): JsonObject {
     const data = object(response['data']); const sdk = object(data['externalToken'])['sdkToken']; const access = data['accessToken'];
     if (typeof sdk !== 'string' || typeof access !== 'string' || !/^[\x21-\x7e]{1,8192}$/.test(sdk) || !/^[\x21-\x7e]{1,8192}$/.test(access)) { throw new CheryError('protocol'); }
-    return { 'version': 1, 'provider': 'jetour', 'device_id': this.deviceId, 'sdk_token': sdk, 'access_token': access };
+    let pwd = data['pwdToken'] ?? data['pcodeToken'] ?? object(data['externalToken'])['pwdToken'];
+    if (typeof pwd !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(pwd)) { pwd = ''; }
+    return { 'version': 1, 'provider': 'jetour', 'device_id': this.deviceId, 'sdk_token': sdk, 'access_token': access, 'pwd_token': pwd };
   }
   async login(phone: string, password: string): Promise<JsonObject> {
     JetourAccountClient.phone(phone); if (!password || password.length > 4096) { throw new CheryError('invalidInput'); }

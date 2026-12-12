@@ -55,8 +55,12 @@ public actor JetourAccountClient {
     let access = response["data"]["accessToken"].text
     guard !sdk.isEmpty, !access.isEmpty, sdk.utf8.count <= 8192, access.utf8.count <= 8192,
       !(sdk + access).unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 }) else { throw CheryError.protocolError }
+    var pwd = response["data"]["pwdToken"].text
+    if pwd.isEmpty { pwd = response["data"]["pcodeToken"].text }
+    if pwd.isEmpty { pwd = response["data"]["externalToken"]["pwdToken"].text }
+    if pwd.isEmpty || pwd.utf8.count > 4096 || pwd.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 }) { pwd = "" }
     return .object(["version": .number(1), "provider": .string("jetour"), "device_id": .string(deviceId),
-      "sdk_token": .string(sdk), "access_token": .string(access)])
+      "sdk_token": .string(sdk), "access_token": .string(access), "pwd_token": .string(pwd)])
   }
   public func login(phone: String, password: String) async throws -> JSON {
     try Self.phone(phone)

@@ -26,6 +26,8 @@ class JetourSTSPTest {
         var state = vectors.getJSONObject("state").getJSONObject("input")
         val routes = mutableListOf<String>()
         val tokens = mutableListOf<String>()
+        val headersLog = mutableListOf<Map<String,String>>()
+        val stateByPath = mutableMapOf<String,JSONObject>()
         var routeOverride: String? = null
         var code = "200"
         var commandMode = ""
@@ -35,6 +37,7 @@ class JetourSTSPTest {
             assertEquals("POST",method); assertEquals("jetour.mychery.com",endpoint.host); assertEquals(86,endpoint.port)
             assertEquals("jetour",headers["tenantId"]); assertEquals("jetour",headers["channelCode"]); assertEquals("jetour",headers["X-BIZ-BRAND"])
             routes.add(path); tokens.add(headers["Access_token"] ?: "")
+            headersLog.add(headers.toMap())
             val envelope = JSONObject(body!!)
             assertEquals(path,envelope.getString("apiCode"))
             assertTrue(envelope.getString("randomstr").matches(Regex("[a-f0-9]{32}")))
@@ -43,7 +46,7 @@ class JetourSTSPTest {
                 assertEquals("synthetic-auth-user",request.getString("userId"))
                 val response = when {
                     path.endsWith("queryBindList") -> { assertEquals("JETOUR",request.getString("brandCode")); list }
-                    path.endsWith("queryVehStatusEV") -> state
+                    path.endsWith("queryVehStatus") || path.endsWith("queryVehStatusEV") -> stateByPath[path] ?: state
                     path.endsWith("getVehFuns") -> JSONObject().put("vin",request.getString("vin")).put("funs",JSONArray())
                     path.endsWith("getSceneControlTask") -> JSONObject().put("vin",request.getString("vin")).put("tasks",JSONArray())
                     path.endsWith("remoteControl") -> {
@@ -59,6 +62,56 @@ class JetourSTSPTest {
             return HTTPResponse(200,JSONObject().put("status","SUCCEED").put("errorCode",code)
                 .put("apiCode",routeOverride ?: "/jetour.mychery.com:86$path").put("body",encoded).toString())
         }
+    }
+    @Test fun sharedRoutingRecoveryAndUnknownEnums() {
+        val vectors = fixture("jetour_stsp_vectors"); val vin = "LVVTEST0000000001"
+        val normalization = vectors.getJSONArray("normalizationCases")
+        for (i in 0 until normalization.length()) {
+            val row = normalization.getJSONObject(i)
+            val value = JetourSTSPClient.normalizeState(row.getJSONObject("input"),vin)
+            val expected = row.getJSONObject("expected")
+            expected.keys().forEach { key ->
+                val want=expected.get(key); val got=value.get(key); val label=row.getString("name")+" "+key
+                when(want){
+                    is JSONObject -> assertEquals(label,want.toString(),got.toString())
+                    is JSONArray -> assertEquals(label,want.toString(),got.toString())
+                    else -> assertEquals(label,want,got)
+                }
+            }
+        }
+        val cases = vectors.getJSONArray("stateRoutingCases")
+        for (i in 0 until cases.length()) {
+            val row = cases.getJSONObject(i); val fake = Fake()
+            val client = JetourSTSPClient(fake.config,"fixture-token","stable-device",fake)
+            val steps = row.getJSONArray("steps")
+            for (j in 0 until steps.length()) {
+                val step = steps.getJSONObject(j)
+                fake.stateByPath["/app-vehicle/v2/appVehicle/queryVehStatus"] = step.getJSONObject("general")
+                fake.stateByPath["/app-vehicle/v2/appVehicle/queryVehStatusEV"] = step.getJSONObject("ev")
+                val before = fake.routes.size; val value = client.state(vin)
+                val actual = fake.routes.drop(before).mapNotNull { path -> if(path.endsWith("queryVehStatus"))"general" else if(path.endsWith("queryVehStatusEV"))"ev" else null }
+                val paths = step.getJSONArray("expectedPaths")
+                assertEquals(row.getString("name"),(0 until paths.length()).map { paths.getString(it) },actual)
+                val expected = step.getJSONObject("expected")
+                expected.keys().forEach { key -> assertEquals(row.getString("name")+" "+key,expected.get(key),value.get(key)) }
+            }
+        }
+    }
+    @Test fun controlCredentialRestoreRotationAndHeaderScope() {
+        val fake=Fake();val vin="LVVTEST0000000001"
+        val session=JSONObject().put("version",1).put("provider","jetour").put("sdk_token","fixture-token")
+            .put("device_id","stable-device").put("pwd_token","synthetic-control-A")
+        val client=JetourSTSPClient.fromSession(fake.config,session,fake)
+        client.state(vin);assertTrue(fake.headersLog.all { !it.containsKey("pcode_token") })
+        fun submit(expected:String?) {
+            client.submitControl(vin,"lock",JSONObject().put("lockType","0"),"fixture-model")
+            assertEquals(expected,fake.headersLog.last()["pcode_token"])
+        }
+        submit("synthetic-control-A")
+        client.updateCredentials("fixture-token","stable-device");submit("synthetic-control-A")
+        client.updateCredentials("synthetic-next-token","stable-device");submit(null)
+        client.setControlCredential("synthetic-control-B");client.setControlCredential("");submit(null)
+        client.setControlCredential("synthetic-control-B");client.updateCredentials("synthetic-next-token","next-device");submit(null)
     }
     @Test fun sharedJavaCryptoAndTypedStateVectors() {
         val vectors = fixture("jetour_stsp_vectors")

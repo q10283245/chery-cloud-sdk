@@ -47,8 +47,10 @@ class JetourAccountClient(
         val access = data.optString("accessToken")
         if (listOf(sdk, access).any { it.isEmpty() || it.toByteArray().size > 8192 || it.any { c -> c.code < 33 || c.code == 127 } })
             throw CheryException("protocol")
+        val pwd = data.optString("pwdToken").ifEmpty { data.optString("pcodeToken") }.ifEmpty { data.optJSONObject("externalToken")?.optString("pwdToken") ?: "" }
+        val usablePwd = pwd.takeIf { it.isNotEmpty() && it.toByteArray().size <= 4096 && it.none { c -> c.code < 33 || c.code == 127 } } ?: ""
         return JSONObject().put("version", 1).put("provider", "jetour").put("device_id", deviceId)
-            .put("sdk_token", sdk).put("access_token", access)
+            .put("sdk_token", sdk).put("access_token", access).put("pwd_token", usablePwd)
     }
     @Synchronized fun login(phone: String, password: String): JSONObject {
         phone(phone)

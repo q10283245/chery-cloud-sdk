@@ -142,5 +142,392 @@
       "lat": "0",
       "lon": "0"
     }
-  }
+  },
+  "normalizationCases": [
+    {
+      "name": "trunk-0",
+      "input": {
+        "trunkDoor": 0
+      },
+      "expected": {
+        "trunkDoor": "0",
+        "stspRawTrunkDoor": 0
+      }
+    },
+    {
+      "name": "trunk-1",
+      "input": {
+        "trunkDoor": 1
+      },
+      "expected": {
+        "trunkDoor": "1",
+        "stspRawTrunkDoor": 1
+      }
+    },
+    {
+      "name": "trunk-2",
+      "input": {
+        "trunkDoor": 2
+      },
+      "expected": {
+        "trunkDoor": "0",
+        "stspRawTrunkDoor": 2
+      }
+    },
+    {
+      "name": "trunk-3",
+      "input": {
+        "trunkDoor": "0"
+      },
+      "expected": {
+        "trunkDoor": "0",
+        "stspRawTrunkDoor": "0"
+      }
+    },
+    {
+      "name": "trunk-4",
+      "input": {
+        "trunkDoor": "1"
+      },
+      "expected": {
+        "trunkDoor": "1",
+        "stspRawTrunkDoor": "1"
+      }
+    },
+    {
+      "name": "trunk-5",
+      "input": {
+        "trunkDoor": "2"
+      },
+      "expected": {
+        "trunkDoor": "0",
+        "stspRawTrunkDoor": "2"
+      }
+    },
+    {
+      "name": "trunk-6",
+      "input": {
+        "trunkDoor": 0.0
+      },
+      "expected": {
+        "trunkDoor": "0",
+        "stspRawTrunkDoor": 0.0
+      }
+    },
+    {
+      "name": "trunk-7",
+      "input": {
+        "trunkDoor": 1.0
+      },
+      "expected": {
+        "trunkDoor": "1",
+        "stspRawTrunkDoor": 1.0
+      }
+    },
+    {
+      "name": "trunk-8",
+      "input": {
+        "trunkDoor": 2.0
+      },
+      "expected": {
+        "trunkDoor": "0",
+        "stspRawTrunkDoor": 2.0
+      }
+    },
+    {
+      "name": "trunk-9",
+      "input": {
+        "trunkDoor": 3
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": 3
+      }
+    },
+    {
+      "name": "trunk-10",
+      "input": {
+        "trunkDoor": -1
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": -1
+      }
+    },
+    {
+      "name": "trunk-11",
+      "input": {
+        "trunkDoor": 1.5
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": 1.5
+      }
+    },
+    {
+      "name": "trunk-12",
+      "input": {
+        "trunkDoor": ""
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": ""
+      }
+    },
+    {
+      "name": "trunk-13",
+      "input": {
+        "trunkDoor": null
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": null
+      }
+    },
+    {
+      "name": "trunk-14",
+      "input": {
+        "trunkDoor": false
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": false
+      }
+    },
+    {
+      "name": "trunk-15",
+      "input": {
+        "trunkDoor": true
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": true
+      }
+    },
+    {
+      "name": "trunk-16",
+      "input": {
+        "trunkDoor": {}
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": {}
+      }
+    },
+    {
+      "name": "trunk-17",
+      "input": {
+        "trunkDoor": []
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": []
+      }
+    },
+    {
+      "name": "trunk-18",
+      "input": {
+        "trunkDoor": "unknown"
+      },
+      "expected": {
+        "trunkDoor": "0xFFFF",
+        "stspRawTrunkDoor": "unknown"
+      }
+    },
+    {
+      "name": "fortification-0",
+      "input": {
+        "fortification": 0
+      },
+      "expected": {
+        "doorLock": "0",
+        "stspRawFortification": 0
+      }
+    },
+    {
+      "name": "fortification-1",
+      "input": {
+        "fortification": 1
+      },
+      "expected": {
+        "doorLock": "1",
+        "stspRawFortification": 1
+      }
+    },
+    {
+      "name": "fortification-0",
+      "input": {
+        "fortification": "0"
+      },
+      "expected": {
+        "doorLock": "0",
+        "stspRawFortification": "0"
+      }
+    },
+    {
+      "name": "fortification-1",
+      "input": {
+        "fortification": "1"
+      },
+      "expected": {
+        "doorLock": "1",
+        "stspRawFortification": "1"
+      }
+    }
+  ],
+  "stateRoutingCases": [
+    {
+      "name": "metadata-is-not-state",
+      "steps": [
+        {
+          "general": {
+            "vehType": "EV",
+            "uploadTime": "synthetic-time",
+            "soc": null
+          },
+          "ev": {
+            "soc": 51
+          },
+          "expectedPaths": [
+            "general",
+            "ev"
+          ],
+          "expected": {
+            "electricitySurplus": 51
+          }
+        },
+        {
+          "general": {},
+          "ev": {
+            "soc": 52
+          },
+          "expectedPaths": [
+            "ev"
+          ],
+          "expected": {
+            "electricitySurplus": 52
+          }
+        }
+      ]
+    },
+    {
+      "name": "two-empty-responses-do-not-stick",
+      "steps": [
+        {
+          "general": {
+            "isAuth": "1"
+          },
+          "ev": {
+            "isAuth": "1"
+          },
+          "expectedPaths": [
+            "general",
+            "ev"
+          ],
+          "expected": {
+            "doorLock": "0xFFFF"
+          }
+        },
+        {
+          "general": {
+            "mileage": 42
+          },
+          "ev": {},
+          "expectedPaths": [
+            "general"
+          ],
+          "expected": {
+            "mileage": 42
+          }
+        }
+      ]
+    },
+    {
+      "name": "cached-endpoint-can-recover",
+      "steps": [
+        {
+          "general": {},
+          "ev": {
+            "soc": 51
+          },
+          "expectedPaths": [
+            "general",
+            "ev"
+          ],
+          "expected": {
+            "electricitySurplus": 51
+          }
+        },
+        {
+          "general": {
+            "mileage": 7
+          },
+          "ev": {},
+          "expectedPaths": [
+            "ev",
+            "general"
+          ],
+          "expected": {
+            "mileage": 7
+          }
+        },
+        {
+          "general": {
+            "mileage": 8
+          },
+          "ev": {},
+          "expectedPaths": [
+            "general"
+          ],
+          "expected": {
+            "mileage": 8
+          }
+        }
+      ]
+    },
+    {
+      "name": "zero-and-false-are-data",
+      "steps": [
+        {
+          "general": {
+            "mileage": 0,
+            "lockParameter": false
+          },
+          "ev": {
+            "soc": 51
+          },
+          "expectedPaths": [
+            "general"
+          ],
+          "expected": {
+            "mileage": 0,
+            "doorLock": "1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "objects-and-sentinels-are-not-data",
+      "steps": [
+        {
+          "general": {
+            "mileage": [],
+            "fuelLevel": {},
+            "soc": "0xFFFF",
+            "uploadTime": "synthetic-time"
+          },
+          "ev": {
+            "soc": 0
+          },
+          "expectedPaths": [
+            "general",
+            "ev"
+          ],
+          "expected": {
+            "electricitySurplus": 0
+          }
+        }
+      ]
+    }
+  ]
 }
