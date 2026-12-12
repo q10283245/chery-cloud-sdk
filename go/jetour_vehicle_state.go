@@ -41,6 +41,8 @@ func JetourVehicleState(raw map[string]any) map[string]any {
 		out["stspRawTrunkDoor"] = value
 		out["trunkDoor"] = "0xFFFF"
 		switch jetourNumericEnum(value) {
+		case "0":
+			out["trunkDoor"] = "0"
 		case "1":
 			out["trunkDoor"] = "1"
 		case "2":

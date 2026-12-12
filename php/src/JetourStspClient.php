@@ -42,7 +42,7 @@ final class JetourStspClient {
     private function operation(callable $operation):mixed {if($this->busy){throw new SdkException('Jetour operation already in progress');}$this->busy=true;try{return $operation();}finally{$this->busy=false;}}
     public function updateCredentials(string $sdkToken,string $deviceId):void {
         self::credential($sdkToken,8192);self::credential($deviceId,128);
-        $this->operation(function()use($sdkToken,$deviceId):void{if($this->sdkToken!==$sdkToken||$this->deviceId!==$deviceId){$this->key=null;$this->userId='';$this->sdkToken=$sdkToken;$this->deviceId=$deviceId;$this->statePaths=[];}});
+        $this->operation(function()use($sdkToken,$deviceId):void{if($this->sdkToken!==$sdkToken||$this->deviceId!==$deviceId){$this->key=null;$this->userId='';$this->sdkToken=$sdkToken;$this->deviceId=$deviceId;$this->statePaths=[];$this->pcodeToken=null;}});
     }
     /** Returns only the SDK-auth user ID; AES material remains private. */
     public function authenticate():string {return $this->operation(function():string{$this->ensureAuth();return $this->userId;});}
@@ -65,7 +65,7 @@ final class JetourStspClient {
         if($beforeSend!==null){$beforeSend();}
         $headers=['Content-Type'=>'application/json; charset=utf-8','User-Agent'=>'okhttp/4.12.0','Access_token'=>$this->sdkToken,
              'tenantId'=>'jetour','channelCode'=>'jetour','channel_code'=>'jetour','X-BIZ-BRAND'=>'jetour'];
-        if($this->pcodeToken!==null){$headers['pcode_token']=$this->pcodeToken;}
+        if($path===self::CONTROL&&$this->pcodeToken!==null){$headers['pcode_token']=$this->pcodeToken;}
         $response=$this->http->request('POST',rtrim($this->config['base_url'],'/').$path,
             $headers,$wire,$timeout===null?$this->timeout:min($this->timeout,$timeout));
         if(!is_int($response['status']??null)||$response['status']<200||$response['status']>=300){throw new HttpException(is_int($response['status']??null)?$response['status']:0);}
@@ -108,23 +108,26 @@ final class JetourStspClient {
         return $result;
     }
     private function bound(string $vin):void {self::vin($vin);foreach($this->readVehicles() as $row){if($row['vin']===$vin){return;}}throw new SdkException('Vehicle is not in current Jetour account list');}
-    private const STATE_SIGNALS=['vehType','vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
+    private const STATE_SIGNALS=['vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
         'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lrbfDoor','rrbfDoor','doorLock',
-        'lockParameter','fortification','latitude','longitude','uploadTime','acquisitionTime','airCondSwitch','batteryVoltage'];
+        'lockParameter','fortification','airCondSwitch','batteryVoltage'];
     private static function stateHasData(array $raw):bool {
-        foreach(self::STATE_SIGNALS as $key){if(array_key_exists($key,$raw)&&!in_array($raw[$key],[null,'','0xFFFF'],true)&&$raw[$key]!==[]){return true;}}
+        foreach(self::STATE_SIGNALS as $key){
+            $value=$raw[$key]??null;
+            if((is_string($value)&&$value!==''&&$value!=='0xFFFF')||is_bool($value)||is_int($value)||(is_float($value)&&is_finite($value))){return true;}
+        }
         return false;
     }
     /** $ev: null=auto (fuel first, EV fallback, cached per VIN), true=EV, false=fuel. */
     public function state(string $vin,?bool $ev=null):array {return $this->operation(function()use($vin,$ev):array{
         $this->bound($vin);
         $paths=$ev===true?[self::STATE_EV]:($ev===false?[self::STATE]:
-            (isset($this->statePaths[$vin])?[$this->statePaths[$vin]]:[self::STATE,self::STATE_EV]));
+            (isset($this->statePaths[$vin])?[$this->statePaths[$vin],$this->statePaths[$vin]===self::STATE?self::STATE_EV:self::STATE]:[self::STATE,self::STATE_EV]));
         $empty=null;$raw=[];
         foreach($paths as $i=>$path){
             $raw=$this->request($path,['userId'=>$this->userId,'vin'=>$vin],$this->key);
             if(array_key_exists('vin',$raw)&&$raw['vin']!==$vin){throw new ProtocolException('Jetour state VIN mismatch');}
-            if($ev===null&&$i===0&&$path===self::STATE&&count($paths)>1&&!self::stateHasData($raw)){$empty=$raw;continue;}
+            if($ev===null&&!self::stateHasData($raw)){unset($this->statePaths[$vin]);$empty=$raw;continue;}
             if($ev===null){$this->statePaths[$vin]=$path;}
             break;
         }
@@ -184,10 +187,11 @@ final class JetourStspClient {
     public static function normalizeState(array $raw):array {
         $out=$raw;if(array_key_exists('doorLock',$raw)){$out['stspRawDoorLock']=$raw['doorLock'];}$out['doorLock']='0xFFFF';
         if(($raw['lockParameter']??null)===true){$out['doorLock']='0';}elseif(($raw['lockParameter']??null)===false){$out['doorLock']='1';}
+        elseif(in_array($raw['fortification']??null,[0,0.0,'0',1,1.0,'1'],true)){$out['stspRawFortification']=$raw['fortification'];$out['doorLock']=in_array($raw['fortification'],[0,0.0,'0'],true)?'0':'1';}
         foreach(['lfbfDoor'=>'frontLeftDoor','rhbfDoor'=>'frontRightDoor','lrbfDoor'=>'backLeftDoor','rrbfDoor'=>'backRightDoor'] as $source=>$target){
             $out[$target]='0xFFFF';if(array_key_exists($source,$raw)){$value=$raw[$source];$out[$target]=in_array($value,[0,1,0.0,1.0,'0','1'],true)?$value:'0xFFFF';}
         }
-        if(array_key_exists('trunkDoor',$raw)){$value=$raw['trunkDoor'];$out['stspRawTrunkDoor']=$value;$out['trunkDoor']=in_array($value,[1,1.0,'1'],true)?'1':(in_array($value,[2,2.0,'2'],true)?'0':'0xFFFF');}
+        if(array_key_exists('trunkDoor',$raw)){$value=$raw['trunkDoor'];$out['stspRawTrunkDoor']=$value;$out['trunkDoor']=in_array($value,[1,1.0,'1'],true)?'1':(in_array($value,[0,0.0,'0',2,2.0,'2'],true)?'0':'0xFFFF');}
         foreach(['soc'=>'electricitySurplus','electricEnduranceMileage'=>'electricitymileage','latitude'=>'lat','longitude'=>'lon'] as $source=>$target){if(array_key_exists($source,$raw)){$out[$target]=$raw[$source];}if($source==='latitude'||$source==='longitude'){unset($out[$source]);}}return $out;
     }
 }

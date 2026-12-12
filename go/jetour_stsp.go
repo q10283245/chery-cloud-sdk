@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -34,10 +35,10 @@ func (JetourSTSPConfig) String() string   { return "JetourSTSPConfig([redacted])
 func (JetourSTSPConfig) GoString() string { return "JetourSTSPConfig([redacted])" }
 
 type JetourSTSPOptions struct {
-	Config      *JetourSTSPConfig
-	HTTP        HTTPDoer
-	Timeout     time.Duration
-	PcodeToken  string // 登录响应 pwdToken；车控请求以 pcode_token 头发送
+	Config     *JetourSTSPConfig
+	HTTP       HTTPDoer
+	Timeout    time.Duration
+	PcodeToken string // 登录响应 pwdToken；车控请求以 pcode_token 头发送
 }
 
 // JetourSTSPClient is a separate Jetour STSP adapter. Constructors do not log in,
@@ -121,6 +122,7 @@ func (c *JetourSTSPClient) UpdateCredentials(sdkToken, deviceID string) error {
 		c.token = sdkToken
 		c.deviceID = deviceID
 		c.statePaths = map[string]string{}
+		c.pcodeToken = ""
 	}
 	return nil
 }
@@ -206,7 +208,7 @@ func (c *JetourSTSPClient) request(ctx context.Context, path string, body map[st
 		}
 	}
 	headers := map[string]string{"Content-Type": "application/json; charset=utf-8", "User-Agent": "okhttp/4.12.0", "Access_token": c.token, "tenantId": "jetour", "channelCode": "jetour", "channel_code": "jetour", "X-BIZ-BRAND": "jetour"}
-	if c.pcodeToken != "" {
+	if path == jetourSTSPControl && c.pcodeToken != "" {
 		headers["pcode_token"] = c.pcodeToken
 	}
 	response, e := c.http.request(ctx, "POST", strings.TrimRight(c.cfg.Base, "/")+path, headers, wire)
@@ -326,22 +328,31 @@ func (c *JetourSTSPClient) bound(ctx context.Context, vin string) error {
 	}
 	return fmt.Errorf("vehicle is not in current Jetour account list")
 }
-var jetourStateSignals = []string{"vehType", "vehStatus", "mileage", "drivMileage", "fuelLevel", "soc",
+
+var jetourStateSignals = []string{"vehStatus", "mileage", "drivMileage", "fuelLevel", "soc",
 	"batteryCapacity", "electricEnduranceMileage", "electricitySurplus", "lfbfDoor", "rhbfDoor",
-	"lrbfDoor", "rrbfDoor", "doorLock", "lockParameter", "fortification", "latitude", "longitude",
-	"uploadTime", "acquisitionTime", "airCondSwitch", "batteryVoltage"}
+	"lrbfDoor", "rrbfDoor", "doorLock", "lockParameter", "fortification", "airCondSwitch", "batteryVoltage"}
 
 func jetourStateHasData(raw map[string]any) bool {
 	for _, key := range jetourStateSignals {
 		if value, exists := raw[key]; exists && value != nil {
 			switch v := value.(type) {
 			case string:
-				if v != "" && v != "0xFFFF" { return true }
-			case []any:
-				if len(v) > 0 { return true }
-			case map[string]any:
-				if len(v) > 0 { return true }
-			default:
+				if v != "" && v != "0xFFFF" {
+					return true
+				}
+			case bool:
+				return true
+			case json.Number:
+				number, err := v.Float64()
+				if err == nil && !math.IsNaN(number) && !math.IsInf(number, 0) {
+					return true
+				}
+			case float64:
+				if !math.IsNaN(v) && !math.IsInf(v, 0) {
+					return true
+				}
+			case int, int64:
 				return true
 			}
 		}
@@ -349,11 +360,14 @@ func jetourStateHasData(raw map[string]any) bool {
 	return false
 }
 
-// State reads vehicle status. ev=nil auto-selects (fuel/general endpoint first,
-// falls back to EV when the response is an empty shell), ev=&true/&false forces one.
+// State auto-selects a useful endpoint, rechecking the other one if a cached
+// endpoint becomes empty. Pass one optional bool to force EV (true) or general (false).
 func (c *JetourSTSPClient) State(ctx context.Context, vin string, ev ...bool) (VehicleState, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(ev) > 1 {
+		return VehicleState{}, fmt.Errorf("at most one EV override is allowed")
+	}
 	if e := c.bound(ctx, vin); e != nil {
 		return VehicleState{}, e
 	}
@@ -364,6 +378,11 @@ func (c *JetourSTSPClient) State(ctx context.Context, vin string, ev ...bool) (V
 	} else if !forced {
 		if cached, ok := c.statePaths[vin]; ok {
 			paths = []string{cached}
+			if cached == jetourSTSPState {
+				paths = append(paths, jetourSTSPStateEV)
+			} else {
+				paths = append(paths, jetourSTSPState)
+			}
 		} else {
 			paths = []string{jetourSTSPState, jetourSTSPStateEV}
 		}
@@ -371,13 +390,16 @@ func (c *JetourSTSPClient) State(ctx context.Context, vin string, ev ...bool) (V
 	var empty map[string]any
 	var raw map[string]any
 	var e error
-	for i, path := range paths {
+	for _, path := range paths {
 		raw, e = c.request(ctx, path, map[string]any{"userId": c.userID, "vin": vin}, c.key)
-		if e != nil { return VehicleState{}, e }
+		if e != nil {
+			return VehicleState{}, e
+		}
 		if value, ok := raw["vin"]; ok && value != vin {
 			return VehicleState{}, fmt.Errorf("Jetour state VIN mismatch")
 		}
-		if !forced && i == 0 && path == jetourSTSPState && !jetourStateHasData(raw) && len(paths) > 1 {
+		if !forced && !jetourStateHasData(raw) {
+			delete(c.statePaths, vin)
 			empty = raw
 			continue
 		}
@@ -386,7 +408,9 @@ func (c *JetourSTSPClient) State(ctx context.Context, vin string, ev ...bool) (V
 		}
 		break
 	}
-	if raw == nil { raw = empty }
+	if raw == nil {
+		raw = empty
+	}
 	return VehicleState{Values: JetourVehicleState(raw), FetchedAt: time.Now()}, nil
 }
 func (c *JetourSTSPClient) Permissions(ctx context.Context, vin string) (map[string]any, error) {

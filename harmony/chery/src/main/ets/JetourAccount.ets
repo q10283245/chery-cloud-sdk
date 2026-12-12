@@ -36,7 +36,7 @@ export class JetourAccountClient {
   private session(response: JsonObject): JsonObject {
     const data = object(response['data']); const sdk = object(data['externalToken'])['sdkToken']; const access = data['accessToken'];
     if (typeof sdk !== 'string' || typeof access !== 'string' || !/^[\x21-\x7e]{1,8192}$/.test(sdk) || !/^[\x21-\x7e]{1,8192}$/.test(access)) { throw new CheryError('protocol'); }
-    let pwd = data['pwd_token'] ?? data['pwdToken'] ?? object(data['externalToken'])['pwdToken'];
+    let pwd = data['pwdToken'] ?? data['pcodeToken'] ?? object(data['externalToken'])['pwdToken'];
     if (typeof pwd !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(pwd)) { pwd = ''; }
     return { 'version': 1, 'provider': 'jetour', 'device_id': this.deviceId, 'sdk_token': sdk, 'access_token': access, 'pwd_token': pwd };
   }

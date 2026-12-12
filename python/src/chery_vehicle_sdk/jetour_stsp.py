@@ -3,6 +3,7 @@ import base64
 import copy
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -32,18 +33,19 @@ _ROUTES = frozenset((AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT
 _RESPONSE_PREFIX = '/jetour.mychery.com:86'
 # 服务端对“错误类型”的车况接口返回空壳：只有 vin/isSupplement/isAuth，
 # 其余字段全为 null。用这些字段判断响应是否含真实车况数据。
-_STATE_SIGNALS = frozenset(('vehType', 'vehStatus', 'mileage', 'drivMileage', 'fuelLevel',
+_STATE_SIGNALS = frozenset(('vehStatus', 'mileage', 'drivMileage', 'fuelLevel',
                             'soc', 'batteryCapacity', 'electricEnduranceMileage', 'electricitySurplus',
                             'lfbfDoor', 'rhbfDoor', 'lrbfDoor', 'rrbfDoor', 'doorLock',
-                            'lockParameter', 'fortification', 'latitude', 'longitude', 'uploadTime',
-                            'acquisitionTime', 'airCondSwitch', 'batteryVoltage'))
+                            'lockParameter', 'fortification', 'airCondSwitch', 'batteryVoltage'))
 
 
 def state_has_data(payload):
     """响应是否含真实车况字段（用于 EV/燃油接口自动选择与回退）。
     只给服务端 raw 响应使用；归一化后 doorLock 等会带 0xFFFF 哨兵，不可再据此判断。"""
     return isinstance(payload, dict) and any(
-        key in payload and payload[key] not in (None, '', [], {}, '0xFFFF')
+        ((isinstance(payload.get(key), str) and payload[key] not in ('', '0xFFFF')) or
+         type(payload.get(key)) in (bool, int) or
+         (type(payload.get(key)) is float and math.isfinite(payload[key])))
         for key in _STATE_SIGNALS)
 
 
@@ -96,10 +98,8 @@ def normalize_jetour_stsp_state(raw):
     if 'trunkDoor' in raw:
         out['stspRawTrunkDoor'] = copy.deepcopy(raw['trunkDoor'])
         trunk = raw['trunkDoor']
-        if type(trunk) in (str, int) and str(trunk) in {'1': '1', '2': '0'}:
-            out['trunkDoor'] = {'1': '1', '2': '0'}[str(trunk)]
-        elif type(trunk) in (str, int):
-            out['trunkDoor'] = str(trunk)  # 非 EV 字段：保留原值，不误判为未知
+        enum = str(int(trunk)) if type(trunk) in (int, float) and trunk in (0, 1, 2) else trunk
+        out['trunkDoor'] = {'0': '0', '1': '1', '2': '0'}.get(enum, '0xFFFF') if isinstance(enum, str) else '0xFFFF'
     for source, target in [('soc', 'electricitySurplus'), ('electricEnduranceMileage', 'electricitymileage'),
                            ('latitude', 'lat'), ('longitude', 'lon')]:
         if source in raw:
@@ -148,12 +148,16 @@ class JetourSTSPClient:
 
     def set_control_credential(self, pcode_token):
         """设置登录响应里的 pwdToken（BFG JWT），车控请求会带上 pcode_token 头。"""
-        self._pcode_token = _text(pcode_token, 'control credential', 4096)
+        value = None if pcode_token is None or pcode_token == '' else _text(pcode_token, 'control credential', 4096)
+        with self._lock:
+            self._pcode_token = value
 
     def update_credentials(self, *, sdk_token, device_id):
         token = _text(sdk_token, 'SDK token')
         device = _text(device_id, 'device ID', 256)
         with self._lock:
+            if (token, device) != (self._sdk_token, self._device_id):
+                self._pcode_token = None
             self._sdk_token, self._device_id = token, device
             self._auth = None
             self._state_paths.clear()
@@ -179,7 +183,7 @@ class JetourSTSPClient:
         headers = {'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'okhttp/4.12.0',
                    'Access_token': self._sdk_token, 'tenantId': 'jetour', 'channelCode': 'jetour',
                    'channel_code': 'jetour', 'X-BIZ-BRAND': 'jetour'}
-        if self._pcode_token:
+        if path == CONTROL and self._pcode_token:
             headers['pcode_token'] = self._pcode_token
         if path == CONTROL and before_send is not None:
             before_send()
@@ -291,13 +295,15 @@ class JetourSTSPClient:
             if not any(row['vin'] == vin for row in self.vehicles()):
                 raise AuthenticationError('Vehicle not in current Jetour account list')
             auth = self._ensure_auth()
+            if ev is not None and type(ev) is not bool:
+                raise ValueError('ev must be a boolean or None')
             cached = self._state_paths.get(vin) if ev is None else None
             if ev is True:
                 paths = (STATE_EV,)
             elif ev is False:
                 paths = (STATE,)
             elif cached is not None:
-                paths = (cached,)
+                paths = (cached, STATE if cached == STATE_EV else STATE_EV)
             else:
                 paths = (STATE, STATE_EV)
             empty = None
@@ -306,11 +312,11 @@ class JetourSTSPClient:
                 self._check_returned_user(result)
                 if 'vin' in result and result['vin'] != vin:
                     raise ProtocolError('Jetour response VIN mismatch')
-                if (ev is None and cached is None and path == STATE
-                        and not state_has_data(result) and index + 1 < len(paths)):
-                    empty = result  # 空壳响应，尝试另一个端点
+                if ev is None and not state_has_data(result):
+                    self._state_paths.pop(vin, None)
+                    empty = result
                     continue
-                if ev is None and cached is None:
+                if ev is None:
                     self._state_paths[vin] = path
                 return normalize_jetour_stsp_state(result)
             return normalize_jetour_stsp_state(empty if empty is not None else result)

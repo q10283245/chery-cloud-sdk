@@ -39,6 +39,7 @@ public actor JetourSTSPClient {
   public func updateCredentials(sdkToken: String, deviceId: String) throws {
     try begin(); defer { active = false }
     guard Self.validCredential(sdkToken), Self.validCredential(deviceId) else { throw CheryError.invalidInput }
+    if token != sdkToken || device != deviceId { pcodeToken = "" }
     token = sdkToken; device = deviceId; authenticated = .null; discovered = []; statePaths = [:]
   }
 
@@ -62,14 +63,14 @@ public actor JetourSTSPClient {
     guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
     let paths: [String]
     if let forced = ev { paths = [forced ? Self.stateEVPath : Self.statePath] }
-    else if let cached = statePaths[vin] { paths = [cached] }
+    else if let cached = statePaths[vin] { paths = [cached, cached == Self.statePath ? Self.stateEVPath : Self.statePath] }
     else { paths = [Self.statePath, Self.stateEVPath] }
     var empty: JSON? = nil
     var raw: JSON = .null
-    for (i, path) in paths.enumerated() {
+    for path in paths {
       let value = try await request(path, body: .object(["userId": authenticated["userId"], "vin": .string(vin)]), key: sessionKey())
-      if value["vin"] != .null && value["vin"] != .string(vin) { throw CheryError.protocolError }
-      if ev == nil && i == 0 && path == Self.statePath && paths.count > 1 && !Self.stateHasData(value) { empty = value; continue }
+      if let supplied = value.object?["vin"], supplied != .string(vin) { throw CheryError.protocolError }
+      if ev == nil && !Self.stateHasData(value) { statePaths.removeValue(forKey: vin); empty = value; continue }
       raw = value
       if ev == nil { statePaths[vin] = path }
       break
@@ -177,14 +178,18 @@ public actor JetourSTSPClient {
   private static let statePath = "/app-vehicle/v2/appVehicle/queryVehStatus"
   private static let stateEVPath = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
   private static let permissionsPath = "/app-vehicle/v1/appVehicle/getVehFuns"
-  private static let stateSignals: Set<String> = ["vehType","vehStatus","mileage","drivMileage","fuelLevel","soc",
+  private static let stateSignals: Set<String> = ["vehStatus","mileage","drivMileage","fuelLevel","soc",
     "batteryCapacity","electricEnduranceMileage","electricitySurplus","lfbfDoor","rhbfDoor","lrbfDoor","rrbfDoor",
-    "doorLock","lockParameter","fortification","latitude","longitude","uploadTime","acquisitionTime","airCondSwitch","batteryVoltage"]
+    "doorLock","lockParameter","fortification","airCondSwitch","batteryVoltage"]
   private static func stateHasData(_ raw: JSON) -> Bool {
     guard raw.object != nil else { return false }
     return stateSignals.contains { key in
-      let v = raw[key]
-      return v != .null && v != .string("") && v != .string("0xFFFF") && v != .array([]) && v != .object([:])
+      switch raw[key] {
+      case .string(let value): return !value.isEmpty && value != "0xFFFF"
+      case .bool: return true
+      case .number(let value): return value.isFinite
+      default: return false
+      }
     }
   }
   private func begin() throws { guard !active else { throw CheryError.busy }; active = true }
@@ -250,7 +255,7 @@ public actor JetourSTSPClient {
   /// Jetour-specific boolean lockParameter contract; never applies Chery doorLock enums.
   static func normalizeState(_ raw: JSON, vin: String) throws -> JSON {
     // 非 EV 车况响应不带 vin；只在服务端明确返回 vin 时核对。
-    guard var value = raw.object, (raw["vin"] == .null || raw["vin"] == .string(vin)) else { throw CheryError.protocolError }
+    guard var value = raw.object, (value["vin"] == nil || value["vin"] == .string(vin)) else { throw CheryError.protocolError }
     if let original = value["doorLock"] { value["stspRawDoorLock"] = original }
     switch raw["lockParameter"] {
     case .bool(true): value["doorLock"] = .string("0")
@@ -276,7 +281,11 @@ public actor JetourSTSPClient {
     }
     if let trunk = value["trunkDoor"] {
       value["stspRawTrunkDoor"] = trunk
-      value["trunkDoor"] = .string(trunk.text == "1" ? "1" : trunk.text == "2" ? "0" : trunk.text == "0" ? "0" : "0xFFFF")
+      switch trunk {
+      case .string("0"), .number(0), .string("2"), .number(2): value["trunkDoor"] = .string("0")
+      case .string("1"), .number(1): value["trunkDoor"] = .string("1")
+      default: value["trunkDoor"] = .string("0xFFFF")
+      }
     }
     value.removeValue(forKey: "latitude"); value.removeValue(forKey: "longitude")
     return .object(value)
@@ -287,7 +296,7 @@ public actor JetourSTSPClient {
     let wire = try preparedWire ?? Self.wire(path: path,body: body,configuration: configuration,key: key)
     var headers = ["Content-Type":"application/json; charset=utf-8", "User-Agent":"okhttp/4.12.0",
         "Access_token":token,"tenantId":"jetour","channelCode":"jetour","channel_code":"jetour","X-BIZ-BRAND":"jetour"]
-    if !pcodeToken.isEmpty { headers["pcode_token"] = pcodeToken }
+    if path == Self.controlPath && !pcodeToken.isEmpty { headers["pcode_token"] = pcodeToken }
     let response = try await transport.request(method: "POST",url: URL(string: configuration["base_url"].text + path)!,
       headers: headers, body: try wire.compact(),timeout:timeout)
     if response.status == 401 { authenticated = .null; discovered = []; throw CheryError.authentication }

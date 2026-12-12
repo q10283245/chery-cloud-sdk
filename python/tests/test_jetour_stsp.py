@@ -36,6 +36,9 @@ class Gateway:
         self.bad_rsa = False
         self.wrong_user = False
         self.empty_fuel_state = False  # 模拟电车：燃油端点返回空壳
+        self.state_by_path = {}
+        self.headers = []
+        self.device_id = 'fixture-device'
 
     def close(self):
         pass
@@ -43,6 +46,7 @@ class Gateway:
     def request(self, method, url, *, headers, json, **kwargs):
         wire = json
         route = urlsplit(url).path
+        self.headers.append((route, dict(headers)))
         assert method == 'POST' and route in (AUTH, VEHICLES, STATE, STATE_EV, PERMISSIONS, SCENES, CONTROL, RESULT)
         assert kwargs['allow_redirects'] is False
         assert all(headers[k] == 'jetour' for k in ('tenantId', 'channelCode', 'channel_code', 'X-BIZ-BRAND'))
@@ -58,7 +62,7 @@ class Gateway:
         assert wire['apiCode'] == route
         self.calls.append((route, body, token))
         if route == AUTH:
-            assert body['userId'] == '' and body['phoneSn'] == hashlib.md5(b'fixture-device').hexdigest()
+            assert body['userId'] == '' and body['phoneSn'] == hashlib.md5(self.device_id.encode()).hexdigest()
             result = {'userId': 'fixture-user-' + token, 'aesKey': secret}
         else:
             assert body['userId'] == 'fixture-user-' + token
@@ -75,7 +79,7 @@ class Gateway:
                           'vin': body['vin'], 'status': 'CMD_FAILED' if self.command_mode == 'failed' else 'CMD_SUCCEED',
                           'failedReason': 'synthetic vehicle refusal' if self.command_mode == 'failed' else ''}
             elif route in (STATE, STATE_EV):
-                result = copy.deepcopy(self.state)
+                result = copy.deepcopy(self.state_by_path.get(route, self.state))
                 if self.empty_fuel_state and route == STATE:
                     result = {'vin': body['vin'], 'isSupplement': '1', 'isAuth': '1'}
                 result['vin'] = 'L' + '9' * 16 if self.wrong_vin else body['vin']
@@ -155,6 +159,45 @@ class JetourSTSPTests(unittest.TestCase):
         self.gateway.calls.clear()
         self.client.state(self.vin, ev=False)
         self.assertEqual(STATE, [x[0] for x in self.gateway.calls if x[0] in (STATE, STATE_EV)][0])
+
+    def test_shared_routing_recovery_and_unknown_value_contracts(self):
+        for case in VECTORS['normalizationCases']:
+            value = normalize_jetour_stsp_state(case['input'])
+            for key, expected in case['expected'].items():
+                self.assertEqual(expected, value[key], (case['name'], key))
+        for case in VECTORS['stateRoutingCases']:
+            gateway = Gateway(self.private)
+            client = JetourSTSPClient(sdk_token='tokenA', device_id='fixture-device', http=gateway, config=gateway.config)
+            for step in case['steps']:
+                gateway.state_by_path = {STATE: step['general'], STATE_EV: step['ev']}
+                before = len(gateway.calls)
+                value = client.state(self.vin)
+                paths = [path for path, _, _ in gateway.calls[before:] if path in (STATE, STATE_EV)]
+                self.assertEqual([STATE if path == 'general' else STATE_EV for path in step['expectedPaths']], paths, case['name'])
+                for key, expected in step['expected'].items():
+                    self.assertEqual(expected, value[key], (case['name'], key))
+
+    def test_control_credential_is_bound_to_session_and_control_route(self):
+        from chery_vehicle_sdk import jetour_client_from_session
+        self.client = jetour_client_from_session({'version': 1, 'provider': 'jetour', 'sdk_token': 'tokenA',
+            'device_id': 'fixture-device', 'pwd_token': 'synthetic-control-A'}, http=self.gateway, config=self.gateway.config)
+        def submit():
+            self.client.submit_control(self.vin, 'lock', {'lockType': '0'}, model_code='fixture-model')
+            return self.gateway.headers[-1][1].get('pcode_token')
+        self.client.state(self.vin)
+        self.assertTrue(all('pcode_token' not in header for _, header in self.gateway.headers))
+        self.assertEqual('synthetic-control-A', submit())
+        self.client.update_credentials(sdk_token='tokenA', device_id='fixture-device')
+        self.assertEqual('synthetic-control-A', submit())
+        self.client.update_credentials(sdk_token='tokenB', device_id='fixture-device')
+        self.assertIsNone(submit())
+        self.client.set_control_credential('synthetic-control-B')
+        self.client.set_control_credential(None)
+        self.assertIsNone(submit())
+        self.client.set_control_credential('synthetic-control-B')
+        self.client.update_credentials(sdk_token='tokenB', device_id='next-device')
+        self.gateway.device_id = 'next-device'
+        self.assertIsNone(submit())
 
     def test_shared_vehicle_permissions_and_missing_car_fail_closed(self):
         granted = VECTORS['vehicles']['expectedVINs'][1]

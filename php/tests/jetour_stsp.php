@@ -13,12 +13,15 @@ foreach($vectors['crypto'] as $vector){
  jetourCheck(STSP::aes($cipher,$key,true)===$vector['plainJson'],'shared decryption');
 }
 $state=JetourStspClient::normalizeState($vectors['state']['input']);foreach($vectors['state']['expected'] as $field=>$value){jetourCheck(array_key_exists($field,$state)&&$state[$field]===$value,'state vector '.$field);}
+foreach($vectors['normalizationCases'] as $row){$value=JetourStspClient::normalizeState($row['input']);foreach($row['expected'] as $key=>$expected){jetourCheck($value[$key]===$expected,$row['name'].' '.$key);}}
 
 final class JetourStspFakeTransport implements Transport {
  public int $calls=0;public int $auths=0;public int $states=0;public string $token='fixture-token';public string $device='fixture-device';public string $mode='';public int $controls=0;public array $lastAuth=[];
+ public array $stateByPath=[];public array $headersLog=[];public array $routes=[];
  public function __construct(public OpenSSLAsymmetricKey $private){}
  public function request(string $method,string $url,array $headers,?string $body,float $timeout):array {
   $this->calls++;jetourCheck($method==='POST'&&parse_url($url,PHP_URL_HOST)==='jetour.invalid','fixed HTTPS endpoint');
+  $this->headersLog[]=$headers;$this->routes[]=parse_url($url,PHP_URL_PATH);
   foreach(['tenantId','channelCode','channel_code','X-BIZ-BRAND'] as $field){jetourCheck(($headers[$field]??null)==='jetour','runtime brand '.$field);}
   jetourCheck(($headers['Access_token']??null)===$this->token,'current SDK token');
   $wire=json_decode($body,true,512,JSON_THROW_ON_ERROR);$path=parse_url($url,PHP_URL_PATH);$auth=str_ends_with($path,'sdkAuth');$raw=base64_decode($wire['body'],true);$key=substr(md5('fixture-aes-'.$this->token),8,16);
@@ -37,6 +40,7 @@ final class JetourStspFakeTransport implements Transport {
    if($this->mode==='duplicate'){$value['bindDtos'][]=$value['bindDtos'][0];}
   }elseif(str_ends_with($path,'queryVehStatus')||str_ends_with($path,'queryVehStatusEV')){
    $this->states++;$value=['vin'=>$this->mode==='wrong-vin'?'LVVTEST0000000003':$data['vin'],'lockParameter'=>true,'unlockStatus'=>'1','soc'=>null,'trunkDoor'=>'2'];
+   if(array_key_exists($path,$this->stateByPath)){$value=$this->stateByPath[$path];}
   }elseif(str_ends_with($path,'remoteControl')){$this->controls++;jetourCheck($data['modelCode']==='fixture-model','explicit model');if($this->mode==='lost'){throw new \CheryVehicleSDK\TransportException('synthetic lost response');}$value=['sendId'=>$this->mode==='bad-ack'?'':'fixture-command'];
   }elseif(str_ends_with($path,'/remote/result')){$value=['sendId'=>$this->mode==='mismatch'?'other':$data['sendId'],'vin'=>$data['vin'],'status'=>$this->mode==='failed'?'CMD_FAILED':'CMD_SUCCEED','failedReason'=>'synthetic refusal'];
   }elseif(str_ends_with($path,'getSceneControlTask')){$value=['vin'=>$data['vin'],'tasks'=>[]];
@@ -44,7 +48,7 @@ final class JetourStspFakeTransport implements Transport {
   else{throw new RuntimeException('Unexpected route');}
   if(!$auth&&$this->mode==='wrong-user'){$value['userId']='unrelated-account';}
   if($auth){$cipher='';foreach(str_split(Crypto::json($value),245) as $part){jetourCheck(openssl_private_encrypt($part,$piece,$this->private,OPENSSL_PKCS1_PADDING),'RSA fixture response');$cipher.=$piece;}}
-  else{$cipher=STSP::aes(Crypto::json($value),$key);}
+  else{$cipher=STSP::aes($value===[]?'{}':Crypto::json($value),$key);}
   if($this->mode==='bad-padding'){$cipher=str_repeat("\0",256);}
   $route=$this->mode==='prefixed'?'/jetour.mychery.com:86'.$path:($this->mode==='wrong-route'?'/evil.invalid'.$path:$path);
   return ['status'=>200,'body'=>Crypto::json(['status'=>'SUCCEED','errorCode'=>200,'apiCode'=>$route,'body'=>base64_encode($cipher)])];
@@ -85,4 +89,21 @@ $account->sendSms($phone,['verified'=>'manual']);jetourCheck(!isset($accountHttp
 $session=$account->loginSms($phone,'123456');jetourCheck($accountHttp->calls[1][2]['deviceId']==='stable-device'&&$accountHttp->calls[1][1]['channelCode']==='jetour','login profile');
 $account->login($phone,'synthetic-password');jetourCheck($session['sdk_token']==='sdk'&&!isset($session['password']),'session');
 jetourCheck(JetourStspClient::fromSession($session,$http,20,$config) instanceof JetourStspClient,'restore session');
+foreach($vectors['stateRoutingCases'] as $row){
+ $fake=new JetourStspFakeTransport($private);$routeClient=new JetourStspClient($fake->token,$fake->device,$fake,20,$config);
+ foreach($row['steps'] as $step){
+  $fake->stateByPath=['/app-vehicle/v2/appVehicle/queryVehStatus'=>$step['general'],'/app-vehicle/v2/appVehicle/queryVehStatusEV'=>$step['ev']];
+  $before=count($fake->routes);$value=$routeClient->state('LVVTEST0000000001');$actual=[];
+  foreach(array_slice($fake->routes,$before) as $path){if(str_ends_with($path,'queryVehStatus')){$actual[]='general';}elseif(str_ends_with($path,'queryVehStatusEV')){$actual[]='ev';}}
+  jetourCheck($actual===$step['expectedPaths'],$row['name'].' routes');
+  foreach($step['expected'] as $key=>$expected){jetourCheck($value[$key]===$expected,$row['name'].' '.$key);}
+ }
+}
+$fake=new JetourStspFakeTransport($private);$boundClient=JetourStspClient::fromSession(['version'=>1,'provider'=>'jetour','sdk_token'=>$fake->token,'device_id'=>$fake->device,'pwd_token'=>'synthetic-control-A'],$fake,20,$config);
+$boundClient->state('LVVTEST0000000001');foreach($fake->headersLog as $header){jetourCheck(!isset($header['pcode_token']),'no control token on reads/auth');}
+$submit=function(?string $expected)use($boundClient,$fake):void{$boundClient->submitControl('LVVTEST0000000001','lock',['lockType'=>'0'],'fixture-model');jetourCheck(($fake->headersLog[array_key_last($fake->headersLog)]['pcode_token']??null)===$expected,'session-bound control header');};
+$submit('synthetic-control-A');$boundClient->updateCredentials($fake->token,$fake->device);$submit('synthetic-control-A');
+$fake->token='synthetic-next-token';$boundClient->updateCredentials($fake->token,$fake->device);$submit(null);
+$boundClient->setControlCredential('synthetic-control-B');$boundClient->setControlCredential(null);$submit(null);
+$boundClient->setControlCredential('synthetic-control-B');$fake->device='synthetic-next-device';$boundClient->updateCredentials($fake->token,$fake->device);$submit(null);
 echo 'PASS: '.$jetourChecks." Jetour STSP checks\n";

@@ -14,6 +14,13 @@ private actor JetourReadFake: HTTPTransport {
   var code = "200"
   var commandMode = ""
   var controls = 0
+  var stateByPath: [String: JSON] = [:]
+  var headersLog: [[String: String]] = []
+  func setRouteStates(general: JSON, ev: JSON) {
+    stateByPath = ["/app-vehicle/v2/appVehicle/queryVehStatus": general,
+                   "/app-vehicle/v2/appVehicle/queryVehStatusEV": ev]
+  }
+  func headerSnapshot() -> [[String: String]] { headersLog }
   func setCommandMode(_ mode: String) { commandMode = mode }
   func controlCount() -> Int { controls }
   init(old: JSON, vectors: JSON) throws {
@@ -34,6 +41,7 @@ private actor JetourReadFake: HTTPTransport {
     XCTAssertEqual(headers["tenantId"],"jetour"); XCTAssertEqual(headers["channelCode"],"jetour")
     XCTAssertEqual(headers["X-BIZ-BRAND"],"jetour")
     routes.append(path); tokens.append(headers["Access_token"] ?? "")
+    headersLog.append(headers)
     let envelope = try JSON.parse(body!)
     XCTAssertEqual(envelope["apiCode"],.string(path))
     XCTAssertEqual(envelope["randomstr"].text.count,32)
@@ -46,7 +54,7 @@ private actor JetourReadFake: HTTPTransport {
       let request = try JSON.parse(String(decoding:raw,as:UTF8.self))
       XCTAssertEqual(request["userId"],.string("synthetic-auth-user"))
       if path.hasSuffix("queryBindList") { XCTAssertEqual(request["brandCode"],.string("JETOUR")); payload = list }
-      else if path.hasSuffix("queryVehStatus") || path.hasSuffix("queryVehStatusEV") { payload = state }
+      else if path.hasSuffix("queryVehStatus") || path.hasSuffix("queryVehStatusEV") { payload = stateByPath[path] ?? state }
       else if path.hasSuffix("getVehFuns") { payload = .object(["vin":request["vin"],"funs":.array([])]) }
       else if path.hasSuffix("getSceneControlTask") { payload = .object(["vin":request["vin"],"tasks":.array([])]) }
       else if path.hasSuffix("remoteControl") {
@@ -68,6 +76,52 @@ final class JetourSTSPTests: XCTestCase {
     try JSON.parse(String(contentsOf:Bundle.module.url(forResource:name,withExtension:"json")!))
   }
   private func transport() throws -> JetourReadFake { try JetourReadFake(old:fixture("stsp_vectors"),vectors:fixture("jetour_stsp_vectors")) }
+  func testSharedRoutingRecoveryAndUnknownEnums() async throws {
+    let vectors = try fixture("jetour_stsp_vectors"), vin = "LVVTEST0000000001"
+    for row in vectors["normalizationCases"].array! {
+      let value = try JetourSTSPClient.normalizeState(row["input"],vin:vin)
+      for (key,expected) in row["expected"].object! { XCTAssertEqual(value[key],expected,row["name"].text + " " + key) }
+    }
+    for row in vectors["stateRoutingCases"].array! {
+      let http = try transport()
+      let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+      for step in row["steps"].array! {
+        await http.setRouteStates(general:step["general"],ev:step["ev"])
+        let before = await http.snapshot().0.count
+        let value = try await client.state(vin:vin)
+        let snapshot = await http.snapshot()
+        let actual = snapshot.0.dropFirst(before).compactMap { path -> String? in
+          path.hasSuffix("queryVehStatus") ? "general" : path.hasSuffix("queryVehStatusEV") ? "ev" : nil
+        }
+        XCTAssertEqual(actual,step["expectedPaths"].array!.map(\.text),row["name"].text)
+        for (key,expected) in step["expected"].object! { XCTAssertEqual(value[key],expected,row["name"].text + " " + key) }
+      }
+    }
+  }
+  func testControlCredentialRestoreRotationAndHeaderScope() async throws {
+    let http = try transport(), vin = "LVVTEST0000000001"
+    let client = try JetourSTSPClient.fromSession(.object(["version":.number(1),"provider":.string("jetour"),
+      "sdk_token":.string("fixture-token"),"device_id":.string("stable-device"),"pwd_token":.string("synthetic-control-A")]), transport:http, configuration:http.config)
+    _ = try await client.state(vin:vin)
+    let initialHeaders = await http.headerSnapshot()
+    XCTAssertTrue(initialHeaders.allSatisfy { $0["pcode_token"] == nil })
+    func submit(_ expected: String?) async throws {
+      _ = try await client.submitControl(vin:vin,action:"lock",parameters:["lockType":.string("0")],modelCode:"fixture-model")
+      let headers = await http.headerSnapshot()
+      XCTAssertEqual(headers.last?["pcode_token"],expected)
+    }
+    try await submit("synthetic-control-A")
+    try await client.updateCredentials(sdkToken:"fixture-token",deviceId:"stable-device")
+    try await submit("synthetic-control-A")
+    try await client.updateCredentials(sdkToken:"synthetic-next-token",deviceId:"stable-device")
+    try await submit(nil)
+    try await client.setControlCredential("synthetic-control-B")
+    try await client.setControlCredential("")
+    try await submit(nil)
+    try await client.setControlCredential("synthetic-control-B")
+    try await client.updateCredentials(sdkToken:"synthetic-next-token",deviceId:"next-device")
+    try await submit(nil)
+  }
   func testSharedJavaCryptoAndStrictStateVectors() throws {
     let vectors = try fixture("jetour_stsp_vectors")
     for vector in vectors["crypto"].array! {
