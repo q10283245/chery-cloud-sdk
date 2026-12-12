@@ -160,7 +160,7 @@ class JetourSTSPTest {
         for(platform in listOf<Any>("2",2,2.0,JSONObject.NULL)) {
             val http=Fake();http.list=JSONObject().put("bindDtos",JSONArray().put(JSONObject().put("vin","LVVTEST0000000001").put("platform",platform))).put("grantDtos",JSONArray())
             val client=JetourSTSPClient(http.config,"fixture-token","stable-device",http)
-            assertEquals("0",client.state("LVVTEST0000000001").getString("doorLock"));assertEquals("/app-vehicle/v2/appVehicle/queryVehStatusEV",http.routes.last())
+            assertEquals("0",client.state("LVVTEST0000000001").getString("doorLock"));assertEquals("/app-vehicle/v2/appVehicle/queryVehStatus",http.routes.last())
         }
     }
     @Test fun ntspRejectionsNeverFallbackAnd401RetiresAuthentication() {

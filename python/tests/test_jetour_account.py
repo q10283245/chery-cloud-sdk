@@ -79,7 +79,7 @@ class JetourAppAccountTests(unittest.TestCase):
         client.send_sms(phone)
         client.send_sms(phone, slide_verify_param={'verified': 'manual'})
         session = client.login_sms(phone, '001234', slide_verify_param={'verified': 'manual'})
-        self.assertEqual(['version', 'provider', 'device_id', 'sdk_token', 'access_token'], list(session))
+        self.assertEqual(['version', 'provider', 'device_id', 'sdk_token', 'access_token', 'pwd_token'], list(session))
         self.assertEqual('sdk', session['sdk_token'])
         client.login(phone, 'test-pass', slide_verify_param={'verified': 'manual'})
         self.assertEqual(6, len(http.calls))  # one SMS, secret+login twice, never a fallback

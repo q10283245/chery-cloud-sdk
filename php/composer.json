@@ -2,7 +2,7 @@
   "name": "q10283245/chery-vehicle-sdk",
   "description": "Independent NTSP client based on Chery Android 3.7.4",
   "type": "library",
-  "version": "0.17.2",
+  "version": "0.17.3",
   "require": {
     "php": ">=8.1",
     "ext-json": "*",

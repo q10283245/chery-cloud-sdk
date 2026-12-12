@@ -297,8 +297,9 @@ class JetourSTSPClient:
         ev=True/False 强制使用 EV/燃油端点。"""
         with self._lock:
             vin = _vin(vin)
-            if not any(row['vin'] == vin for row in self.vehicles()):
-                raise AuthenticationError('Vehicle not in current Jetour account list')
+            car = self._require_vehicle(vin)
+            if self._platform(car) == '0':
+                return self._ntsp_state(vin)
             auth = self._ensure_auth()
             if ev is not None and type(ev) is not bool:
                 raise ValueError('ev must be a boolean or None')

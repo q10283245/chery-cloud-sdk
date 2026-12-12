@@ -187,7 +187,7 @@ final class JetourSTSPTests: XCTestCase {
       await http.setList(.object(["bindDtos":.array([.object(["vin":.string("LVVTEST0000000001"),"platform":platform])]),"grantDtos":.array([])]))
       let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
       let result = try await client.state(vin:"LVVTEST0000000001"); XCTAssertEqual(result["doorLock"],.string("0"))
-      let routes = await http.snapshot().0; XCTAssertEqual(routes.last,"/app-vehicle/v2/appVehicle/queryVehStatusEV")
+      let routes = await http.snapshot().0; XCTAssertEqual(routes.last,"/app-vehicle/v2/appVehicle/queryVehStatus")
     }
   }
   func testNTSPRejectionsDoNotFallbackAnd401RetiresAuthentication() async throws {

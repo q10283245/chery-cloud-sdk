@@ -1,6 +1,6 @@
 # Chery Cloud SDK / 奇瑞云端车辆 SDK
 
-面向奇瑞汽车、智云互联、奇瑞 QQ 和捷途 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.17.2**。
+面向奇瑞汽车、智云互联、奇瑞 QQ 和捷途 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.17.3**。
 
 本版同步捷途 App 账号登录修复，保留显式 Java 兼容模式，并合入社区的 STSP 车况接口选择和车控令牌恢复。捷途 platform=0 车辆自动分流到 NTSP 车况读取，见[NTSP 接入](docs/jetour-ntsp.md)。核心控制的已验证结果及限制见[捷途实车记录](docs/jetour-live-validation-20261211.md)，调用说明见[捷途接入](docs/jetour-stsp.md)。
 
