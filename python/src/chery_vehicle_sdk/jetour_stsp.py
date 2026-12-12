@@ -35,8 +35,9 @@ _RESPONSE_PREFIX = '/jetour.mychery.com:86'
 # 其余字段全为 null。用这些字段判断响应是否含真实车况数据。
 _STATE_SIGNALS = frozenset(('vehStatus', 'mileage', 'drivMileage', 'fuelLevel',
                             'soc', 'batteryCapacity', 'electricEnduranceMileage', 'electricitySurplus',
-                            'lfbfDoor', 'rhbfDoor', 'lrbfDoor', 'rrbfDoor', 'doorLock',
-                            'lockParameter', 'fortification', 'airCondSwitch', 'batteryVoltage'))
+                            'lfbfDoor', 'rhbfDoor', 'lfatDoor', 'rhatDoor', 'doorLock',
+                            'lockParameter', 'fortification', 'airCondSwitch', 'batteryVoltage',
+                            'lfbfWind', 'rhbfWind', 'lfatWind', 'rhatWind'))
 
 
 def state_has_data(payload):
@@ -91,10 +92,28 @@ def normalize_jetour_stsp_state(raw):
         out['doorLock'] = '0' if str(raw['fortification']) == '0' else '1'
     else:
         out['doorLock'] = '0xFFFF'
+    # 车门字段名以实车 queryVehStatus 响应为准：左前 lfbf / 右前 rhbf / 左后 lfat / 右后 rhat。
+    # 旧实现写的 lrbfDoor / rrbfDoor 在响应里不存在，两个后门会恒为未知。
     for source, target in [('lfbfDoor', 'frontLeftDoor'), ('rhbfDoor', 'frontRightDoor'),
-                           ('lrbfDoor', 'backLeftDoor'), ('rrbfDoor', 'backRightDoor')]:
+                           ('lfatDoor', 'backLeftDoor'), ('rhatDoor', 'backRightDoor')]:
         value = raw.get(source)
         out[target] = value if type(value) in (str, int) and value in ('0', '1', 0, 1) else '0xFFFF'
+    # 车窗：lfbfWind / rhbfWind / lfatWind / rhatWind，语义与车门一致（0 关闭 / 1 打开）。
+    # App 侧读 *WindowState，这里做一次别名。
+    for source, target in [('lfbfWind', 'frontLeftWindowState'), ('rhbfWind', 'frontRightWindowState'),
+                           ('lfatWind', 'backLeftWindowState'), ('rhatWind', 'backRightWindowState')]:
+        value = raw.get(source)
+        out[target] = value if type(value) in (str, int) and value in ('0', '1', 0, 1) else '0xFFFF'
+    # 车窗总览：0 全关、1 有窗未关；任一未知时不臆测。
+    windows = [out.get(k) for k in ('frontLeftWindowState', 'frontRightWindowState',
+                                    'backLeftWindowState', 'backRightWindowState')]
+    windows = [str(w) for w in windows]
+    if all(w == '0' for w in windows):
+        out['windowStatus'] = '0'
+    elif any(w == '1' for w in windows):
+        out['windowStatus'] = '1'
+    else:
+        out['windowStatus'] = '0xFFFF'
     if 'trunkDoor' in raw:
         out['stspRawTrunkDoor'] = copy.deepcopy(raw['trunkDoor'])
         trunk = raw['trunkDoor']

@@ -331,7 +331,8 @@ func (c *JetourSTSPClient) bound(ctx context.Context, vin string) error {
 
 var jetourStateSignals = []string{"vehStatus", "mileage", "drivMileage", "fuelLevel", "soc",
 	"batteryCapacity", "electricEnduranceMileage", "electricitySurplus", "lfbfDoor", "rhbfDoor",
-	"lrbfDoor", "rrbfDoor", "doorLock", "lockParameter", "fortification", "airCondSwitch", "batteryVoltage"}
+	"lfatDoor", "rhatDoor", "doorLock", "lockParameter", "fortification", "airCondSwitch", "batteryVoltage",
+	"lfbfWind", "rhbfWind", "lfatWind", "rhatWind"}
 
 func jetourStateHasData(raw map[string]any) bool {
 	for _, key := range jetourStateSignals {

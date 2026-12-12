@@ -29,13 +29,45 @@ func JetourVehicleState(raw map[string]any) map[string]any {
 		out["stspRawFortification"] = raw["fortification"]
 		out["doorLock"] = fort
 	}
-	for source, target := range map[string]string{"lfbfDoor": "frontLeftDoor", "rhbfDoor": "frontRightDoor", "lrbfDoor": "backLeftDoor", "rrbfDoor": "backRightDoor"} {
+	// 车门字段名以实车 queryVehStatus 响应为准：左前 lfbf / 右前 rhbf / 左后 lfat / 右后 rhat。
+	// 旧实现写的 lrbfDoor / rrbfDoor 在响应里不存在，两个后门会恒为未知。
+	for source, target := range map[string]string{"lfbfDoor": "frontLeftDoor", "rhbfDoor": "frontRightDoor", "lfatDoor": "backLeftDoor", "rhatDoor": "backRightDoor"} {
 		out[target] = "0xFFFF"
 		if value, exists := raw[source]; exists {
 			if jetourDoorBit(value) {
 				out[target] = value
 			}
 		}
+	}
+	// 车窗：lfbfWind / rhbfWind / lfatWind / rhatWind，语义与车门一致（0 关闭 / 1 打开）。
+	for source, target := range map[string]string{"lfbfWind": "frontLeftWindowState", "rhbfWind": "frontRightWindowState", "lfatWind": "backLeftWindowState", "rhatWind": "backRightWindowState"} {
+		out[target] = "0xFFFF"
+		if value, exists := raw[source]; exists {
+			if jetourDoorBit(value) {
+				out[target] = value
+			}
+		}
+	}
+	// 车窗总览：0 全关、1 有窗未关；任一未知时不臆测。
+	windowKeys := []string{"frontLeftWindowState", "frontRightWindowState", "backLeftWindowState", "backRightWindowState"}
+	allClosed, anyOpen := true, false
+	for _, key := range windowKeys {
+		switch out[key] {
+		case "0":
+		case "1":
+			anyOpen = true
+			allClosed = false
+		default:
+			allClosed = false
+		}
+	}
+	switch {
+	case allClosed:
+		out["windowStatus"] = "0"
+	case anyOpen:
+		out["windowStatus"] = "1"
+	default:
+		out["windowStatus"] = "0xFFFF"
 	}
 	if value, exists := raw["trunkDoor"]; exists {
 		out["stspRawTrunkDoor"] = value

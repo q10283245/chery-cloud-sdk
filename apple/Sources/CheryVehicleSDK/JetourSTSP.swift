@@ -179,8 +179,9 @@ public actor JetourSTSPClient {
   private static let stateEVPath = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
   private static let permissionsPath = "/app-vehicle/v1/appVehicle/getVehFuns"
   private static let stateSignals: Set<String> = ["vehStatus","mileage","drivMileage","fuelLevel","soc",
-    "batteryCapacity","electricEnduranceMileage","electricitySurplus","lfbfDoor","rhbfDoor","lrbfDoor","rrbfDoor",
-    "doorLock","lockParameter","fortification","airCondSwitch","batteryVoltage"]
+    "batteryCapacity","electricEnduranceMileage","electricitySurplus","lfbfDoor","rhbfDoor","lfatDoor","rhatDoor",
+    "doorLock","lockParameter","fortification","airCondSwitch","batteryVoltage",
+    "lfbfWind","rhbfWind","lfatWind","rhatWind"]
   private static func stateHasData(_ raw: JSON) -> Bool {
     guard raw.object != nil else { return false }
     return stateSignals.contains { key in
@@ -267,14 +268,31 @@ public actor JetourSTSPClient {
         value["doorLock"] = .string(fort)
       } else { value["doorLock"] = .string("0xFFFF") }
     }
+    // 车门字段名以实车 queryVehStatus 响应为准：左前 lfbf / 右前 rhbf / 左后 lfat / 右后 rhat。
+    // 旧实现写的 lrbfDoor / rrbfDoor 在响应里不存在，两个后门会恒为未知。
     for (source,target) in [("lfbfDoor","frontLeftDoor"),("rhbfDoor","frontRightDoor"),
-      ("lrbfDoor","backLeftDoor"),("rrbfDoor","backRightDoor")] {
+      ("lfatDoor","backLeftDoor"),("rhatDoor","backRightDoor")] {
       switch raw[source] {
       case .number(let n) where n == 0 || n == 1: value[target] = .number(n)
       case .string(let s) where s == "0" || s == "1": value[target] = .string(s)
       default: value[target] = .string("0xFFFF")
       }
     }
+    // 车窗：lfbfWind / rhbfWind / lfatWind / rhatWind，语义与车门一致（0 关闭 / 1 打开）。
+    for (source,target) in [("lfbfWind","frontLeftWindowState"),("rhbfWind","frontRightWindowState"),
+      ("lfatWind","backLeftWindowState"),("rhatWind","backRightWindowState")] {
+      switch raw[source] {
+      case .number(let n) where n == 0 || n == 1: value[target] = .number(n)
+      case .string(let s) where s == "0" || s == "1": value[target] = .string(s)
+      default: value[target] = .string("0xFFFF")
+      }
+    }
+    // 车窗总览：0 全关、1 有窗未关；任一未知时不臆测。
+    let windowStates = ["frontLeftWindowState","frontRightWindowState","backLeftWindowState","backRightWindowState"]
+      .map { value[$0]?.text ?? "0xFFFF" }
+    if windowStates.allSatisfy({ $0 == "0" }) { value["windowStatus"] = .string("0") }
+    else if windowStates.contains("1") { value["windowStatus"] = .string("1") }
+    else { value["windowStatus"] = .string("0xFFFF") }
     for (source,target) in [("soc","electricitySurplus"),("electricEnduranceMileage","electricitymileage"),
       ("latitude","lat"),("longitude","lon")] {
       if let item = value[source] { value[target] = item }

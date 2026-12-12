@@ -109,8 +109,9 @@ final class JetourStspClient {
     }
     private function bound(string $vin):void {self::vin($vin);foreach($this->readVehicles() as $row){if($row['vin']===$vin){return;}}throw new SdkException('Vehicle is not in current Jetour account list');}
     private const STATE_SIGNALS=['vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
-        'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lrbfDoor','rrbfDoor','doorLock',
-        'lockParameter','fortification','airCondSwitch','batteryVoltage'];
+        'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lfatDoor','rhatDoor','doorLock',
+        'lockParameter','fortification','airCondSwitch','batteryVoltage',
+        'lfbfWind','rhbfWind','lfatWind','rhatWind'];
     private static function stateHasData(array $raw):bool {
         foreach(self::STATE_SIGNALS as $key){
             $value=$raw[$key]??null;
@@ -188,10 +189,17 @@ final class JetourStspClient {
         $out=$raw;if(array_key_exists('doorLock',$raw)){$out['stspRawDoorLock']=$raw['doorLock'];}$out['doorLock']='0xFFFF';
         if(($raw['lockParameter']??null)===true){$out['doorLock']='0';}elseif(($raw['lockParameter']??null)===false){$out['doorLock']='1';}
         elseif(in_array($raw['fortification']??null,[0,0.0,'0',1,1.0,'1'],true)){$out['stspRawFortification']=$raw['fortification'];$out['doorLock']=in_array($raw['fortification'],[0,0.0,'0'],true)?'0':'1';}
-        foreach(['lfbfDoor'=>'frontLeftDoor','rhbfDoor'=>'frontRightDoor','lrbfDoor'=>'backLeftDoor','rrbfDoor'=>'backRightDoor'] as $source=>$target){
+        foreach(['lfbfDoor'=>'frontLeftDoor','rhbfDoor'=>'frontRightDoor','lfatDoor'=>'backLeftDoor','rhatDoor'=>'backRightDoor'] as $source=>$target){
             $out[$target]='0xFFFF';if(array_key_exists($source,$raw)){$value=$raw[$source];$out[$target]=in_array($value,[0,1,0.0,1.0,'0','1'],true)?$value:'0xFFFF';}
         }
         if(array_key_exists('trunkDoor',$raw)){$value=$raw['trunkDoor'];$out['stspRawTrunkDoor']=$value;$out['trunkDoor']=in_array($value,[1,1.0,'1'],true)?'1':(in_array($value,[0,0.0,'0',2,2.0,'2'],true)?'0':'0xFFFF');}
+        // 车窗：lfbfWind / rhbfWind / lfatWind / rhatWind，语义与车门一致（0 关闭 / 1 打开）。
+        foreach(['lfbfWind'=>'frontLeftWindowState','rhbfWind'=>'frontRightWindowState','lfatWind'=>'backLeftWindowState','rhatWind'=>'backRightWindowState'] as $source=>$target){
+            $out[$target]='0xFFFF';if(array_key_exists($source,$raw)){$value=$raw[$source];$out[$target]=in_array($value,[0,1,0.0,1.0,'0','1'],true)?$value:'0xFFFF';}
+        }
+        // 车窗总览：0 全关、1 有窗未关；任一未知时不臆测。
+        $windows=[];foreach(['frontLeftWindowState','frontRightWindowState','backLeftWindowState','backRightWindowState'] as $key){$windows[]=(string)$out[$key];}
+        if(!array_diff($windows,['0'])){$out['windowStatus']='0';}elseif(in_array('1',$windows,true)){$out['windowStatus']='1';}else{$out['windowStatus']='0xFFFF';}
         foreach(['soc'=>'electricitySurplus','electricEnduranceMileage'=>'electricitymileage','latitude'=>'lat','longitude'=>'lon'] as $source=>$target){if(array_key_exists($source,$raw)){$out[$target]=$raw[$source];}if($source==='latitude'||$source==='longitude'){unset($out[$source]);}}return $out;
     }
 }

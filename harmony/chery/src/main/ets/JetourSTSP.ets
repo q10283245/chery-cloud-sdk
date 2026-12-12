@@ -23,8 +23,9 @@ export class JetourSTSPClient {
   private static STATE: string = '/app-vehicle/v2/appVehicle/queryVehStatus';
   private static STATE_EV: string = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
   private static STATE_SIGNALS: string[] = ['vehStatus','mileage','drivMileage','fuelLevel','soc','batteryCapacity',
-    'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lrbfDoor','rrbfDoor','doorLock',
-    'lockParameter','fortification','airCondSwitch','batteryVoltage'];
+    'electricEnduranceMileage','electricitySurplus','lfbfDoor','rhbfDoor','lfatDoor','rhatDoor','doorLock',
+    'lockParameter','fortification','airCondSwitch','batteryVoltage',
+    'lfbfWind','rhbfWind','lfatWind','rhatWind'];
   private static stateHasData(raw: JsonObject): boolean {
     return JetourSTSPClient.STATE_SIGNALS.some((key: string) => {
       const v = raw[key];
@@ -269,11 +270,24 @@ export function normalizeJetourSTSPState(raw: JsonObject): JsonObject {
   out['doorLock'] = copy['lockParameter'] === true ? '0' : copy['lockParameter'] === false ? '1'
     : fort === '0' || fort === 0 ? (out['stspRawFortification'] = fort, '0')
     : fort === '1' || fort === 1 ? (out['stspRawFortification'] = fort, '1') : '0xFFFF';
-  const doors: Record<string, string> = { 'lfbfDoor': 'frontLeftDoor', 'rhbfDoor': 'frontRightDoor', 'lrbfDoor': 'backLeftDoor', 'rrbfDoor': 'backRightDoor' };
+  // 车门字段名以实车 queryVehStatus 响应为准：左前 lfbf / 右前 rhbf / 左后 lfat / 右后 rhat。
+  // 旧实现写的 lrbfDoor / rrbfDoor 在响应里不存在，两个后门会恒为未知。
+  const doors: Record<string, string> = { 'lfbfDoor': 'frontLeftDoor', 'rhbfDoor': 'frontRightDoor', 'lfatDoor': 'backLeftDoor', 'rhatDoor': 'backRightDoor' };
   Object.keys(doors).forEach((key: string) => {
     const value = copy[key];
     out[doors[key]] = value === '0' || value === '1' || (typeof value === 'number' && (value === 0 || value === 1)) ? value : '0xFFFF';
   });
+  // 车窗：lfbfWind / rhbfWind / lfatWind / rhatWind，语义与车门一致（0 关闭 / 1 打开）。
+  const windows: Record<string, string> = { 'lfbfWind': 'frontLeftWindowState', 'rhbfWind': 'frontRightWindowState', 'lfatWind': 'backLeftWindowState', 'rhatWind': 'backRightWindowState' };
+  Object.keys(windows).forEach((key: string) => {
+    const value = copy[key];
+    out[windows[key]] = value === '0' || value === '1' || (typeof value === 'number' && (value === 0 || value === 1)) ? value : '0xFFFF';
+  });
+  // 车窗总览：0 全关、1 有窗未关；任一未知时不臆测。
+  const windowStates = ['frontLeftWindowState', 'frontRightWindowState', 'backLeftWindowState', 'backRightWindowState']
+    .map((key: string) => String(out[key]));
+  out['windowStatus'] = windowStates.every((v: string) => v === '0') ? '0'
+    : windowStates.some((v: string) => v === '1') ? '1' : '0xFFFF';
   if (copy['trunkDoor'] !== undefined) {
     out['stspRawTrunkDoor'] = copy['trunkDoor'];
     out['trunkDoor'] = copy['trunkDoor'] === '1' || copy['trunkDoor'] === 1 ? '1' : copy['trunkDoor'] === '2' || copy['trunkDoor'] === 2 ? '0'

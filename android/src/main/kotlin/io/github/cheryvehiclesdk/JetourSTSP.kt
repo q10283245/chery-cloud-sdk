@@ -242,8 +242,9 @@ class JetourSTSPClient(
         private const val STATE_EV = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
         private const val PERMISSIONS = "/app-vehicle/v1/appVehicle/getVehFuns"
         private val STATE_SIGNALS = setOf("vehStatus","mileage","drivMileage","fuelLevel","soc","batteryCapacity",
-            "electricEnduranceMileage","electricitySurplus","lfbfDoor","rhbfDoor","lrbfDoor","rrbfDoor","doorLock",
-            "lockParameter","fortification","airCondSwitch","batteryVoltage")
+            "electricEnduranceMileage","electricitySurplus","lfbfDoor","rhbfDoor","lfatDoor","rhatDoor","doorLock",
+            "lockParameter","fortification","airCondSwitch","batteryVoltage",
+            "lfbfWind","rhbfWind","lfatWind","rhatWind")
         private fun stateHasData(raw: JSONObject): Boolean = STATE_SIGNALS.any { key ->
             when (val value = raw.opt(key)) {
                 is String -> value.isNotEmpty() && value != "0xFFFF"
@@ -333,12 +334,31 @@ class JetourSTSPClient(
                 fort == "1" || fort == 1 -> { out.put("stspRawFortification",fort); "1" }
                 else -> "0xFFFF"
             })
-            for ((source,target) in listOf("lfbfDoor" to "frontLeftDoor","rhbfDoor" to "frontRightDoor","lrbfDoor" to "backLeftDoor","rrbfDoor" to "backRightDoor")) {
+            // 车门字段名以实车 queryVehStatus 响应为准：左前 lfbf / 右前 rhbf / 左后 lfat / 右后 rhat。
+            // 旧实现写的 lrbfDoor / rrbfDoor 在响应里不存在，两个后门会恒为未知。
+            for ((source,target) in listOf("lfbfDoor" to "frontLeftDoor","rhbfDoor" to "frontRightDoor","lfatDoor" to "backLeftDoor","rhatDoor" to "backRightDoor")) {
                 val value = raw.opt(source)
                 val valid = (value is String && value in setOf("0","1")) ||
                     (value is Number && value !is Float && value !is Double && value.toLong() in 0L..1L)
                 out.put(target,if (valid) value else "0xFFFF")
             }
+            // 车窗：捷途把四个车窗放在 lfbfWind / rhbfWind / lfatWind / rhatWind，
+            // 语义与车门一致（0 关闭、1 打开）。App 侧读的是 *WindowState，这里做一次别名。
+            for ((source,target) in listOf("lfbfWind" to "frontLeftWindowState","rhbfWind" to "frontRightWindowState",
+                                            "lfatWind" to "backLeftWindowState","rhatWind" to "backRightWindowState")) {
+                val value = raw.opt(source)
+                val valid = (value is String && value in setOf("0","1")) ||
+                    (value is Number && value !is Float && value !is Double && value.toLong() in 0L..1L)
+                out.put(target,if (valid) value else "0xFFFF")
+            }
+            // 车窗总览：0 全关、1 有窗未关；任一车窗未知时不臆测。
+            val windowStates = listOf("frontLeftWindowState","frontRightWindowState","backLeftWindowState","backRightWindowState")
+                .map { out.optString(it) }
+            out.put("windowStatus",when {
+                windowStates.all { it == "0" } -> "0"
+                windowStates.any { it == "1" } -> "1"
+                else -> "0xFFFF"
+            })
             for ((source,target) in listOf("soc" to "electricitySurplus","electricEnduranceMileage" to "electricitymileage","latitude" to "lat","longitude" to "lon"))
                 if (out.has(source)) out.put(target,out.get(source))
             if (out.has("trunkDoor")) {
